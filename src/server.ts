@@ -46,6 +46,7 @@ export class OneBotService extends Service implements OneBotActionDispatcher {
       appName: serverConfig.appName,
       autoPassiveReply: serverConfig.autoPassiveReply ?? true,
       passiveReplyTtl: ttlSeconds,
+      qqTextImageLayout: serverConfig.qqTextImageLayout ?? 'markdown',
       messageIdMapper: this.messageIdMapper,
       passiveReplyCache: this.passiveReplyCache,
       entityCache: this.entityCache,

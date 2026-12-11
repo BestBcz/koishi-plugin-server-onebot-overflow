@@ -11,6 +11,7 @@
 
 - **双向 `int32` `message_id` 映射**：将 QQ 官方 `ROBOT1.0_...` 等字符串消息 ID 映射为正 `int32` 整数（带 LRU 淘汰与回绕），解决 Overflow 解析 `NumberFormatException`，并在 `reply` / `get_msg` / `delete_msg` 中自动还原。
 - **QQ 被动回复上下文自动注入**：按会话缓存最近入站 `session`（默认 TTL 290 秒，可配置开关 `autoPassiveReply` 与 `passiveReplyTtl`），连续图文回复时配合 `adapter-qq` 自动递增 `msg_seq`。
+- **QQ 图文混排按原顺序单气泡发送**：可配置 `qqTextImageLayout`（默认 `markdown`）：插件「图在前、文在后」走原生 `msg_type: 7` 单气泡；「文在前、图在后」或混合图文自动通过 `adapter-qq-crack` 原生 Markdown 单气泡按插件原顺序发送，无权限或失败时自动回落富媒体模式。
 - **Overflow / OneBot v11 严格兼容**：数值字段类型校验、`@机器人` 与前导空白清洗、`base64://` / `file://` / `http(s)://` 多媒体处理，以及常用查询接口的优雅降级。
 - **向后兼容**：保持原有正向/反向 WebSocket、心跳、自定义 Action 扩展能力，同时兼容其他非 QQ 官方适配器。
 

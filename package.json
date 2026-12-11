@@ -1,6 +1,6 @@
 {
   "name": "koishi-plugin-server-onebot-overflow",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "为 server-onebot 适配 Overflow 与 QQ 官方机器人（OneBot v11）",
   "main": "lib/index.js",
   "typings": "lib/index.d.ts",
