@@ -1133,6 +1133,75 @@ async function resolveTargetBot(
   return nonOneBot || bots[0] || null
 }
 
+/**
+ * Both `@satorijs/adapter-qq` and `koishi-plugin-adapter-qq-crack` use an image-before-text
+ * (`先图后文`) `QQMessageEncoder`: visiting an `<img>` flushes any preceding text as a separate
+ * message. For single-image + text messages on `platform === 'qq'`, placing the image before
+ * text (while preserving leading `quote`/`passive` control elements) lets QQ send both media
+ * and text together in one single `msg_type: 7` message bubble.
+ */
+export function normalizeQQMediaTextElements(elements: any[]): any[] {
+  if (!Array.isArray(elements) || elements.length < 2) return elements
+
+  const controlElements: any[] = []
+  const imageElements: any[] = []
+  const inlineElements: any[] = []
+  let sawTextBeforeImage = false
+
+  for (const el of elements) {
+    if (!el || typeof el !== 'object') return elements
+    const type = el.type
+    if (type === 'quote' || type === 'passive') {
+      controlElements.push(el)
+    } else if (type === 'img' || type === 'image') {
+      imageElements.push(el)
+    } else if (type === 'text' || type === 'br' || type === 'at' || type === 'face') {
+      if (imageElements.length === 0) {
+        const isEmptyText = type === 'text' && !String(el.attrs?.content ?? '').trim()
+        if (!isEmptyText) {
+          sawTextBeforeImage = true
+        }
+      }
+      inlineElements.push(el)
+    } else {
+      return elements
+    }
+  }
+
+  if (imageElements.length !== 1 || !sawTextBeforeImage) {
+    return elements
+  }
+
+  const cleanedInline = inlineElements.map(el =>
+    el.type === 'text'
+      ? h.text(String(el.attrs?.content ?? ''))
+      : el,
+  )
+
+  while (cleanedInline.length > 0) {
+    const last = cleanedInline[cleanedInline.length - 1]
+    if (last.type === 'br') {
+      cleanedInline.pop()
+    } else if (last.type === 'text') {
+      const trimmed = String(last.attrs?.content ?? '').replace(/[\r\n]+$/, '')
+      if (trimmed.length === 0) {
+        cleanedInline.pop()
+      } else {
+        cleanedInline[cleanedInline.length - 1] = h.text(trimmed)
+        break
+      }
+    } else {
+      break
+    }
+  }
+
+  if (cleanedInline.length === 0) {
+    return elements
+  }
+
+  return [...controlElements, imageElements[0], ...cleanedInline]
+}
+
 export async function sendWithSession(
   ctx: any,
   targetChannelId: string,
@@ -1217,21 +1286,24 @@ export async function sendWithSession(
     const passiveSession = passiveEntry?.session
     const sendOptions = passiveSession ? { session: passiveSession } : undefined
     const referrer = passiveSession?.event?.referrer ?? passiveSession?.guildId
+    const outboundElements = targetBot.platform === 'qq'
+      ? normalizeQQMediaTextElements(elements)
+      : elements
 
     try {
       let result: string | string[]
       if (isPrivate) {
         const realUserId = targetUserId || (targetChannelId.startsWith('private:') ? targetChannelId.slice(8) : targetChannelId)
         if (targetBot.platform === 'qqguild' && passiveSession?.channelId) {
-          result = await targetBot.sendMessage(passiveSession.channelId, elements, referrer, sendOptions)
+          result = await targetBot.sendMessage(passiveSession.channelId, outboundElements, referrer, sendOptions)
         } else if (typeof targetBot.sendPrivateMessage === 'function' && realUserId) {
-          result = await targetBot.sendPrivateMessage(realUserId, elements, passiveSession?.guildId, sendOptions)
+          result = await targetBot.sendPrivateMessage(realUserId, outboundElements, passiveSession?.guildId, sendOptions)
         } else {
-          result = await targetBot.sendMessage(passiveSession?.channelId || realUserId, elements, referrer, sendOptions)
+          result = await targetBot.sendMessage(passiveSession?.channelId || realUserId, outboundElements, referrer, sendOptions)
         }
       } else {
         const sendChannelId = passiveSession?.channelId || targetChannelId
-        result = await targetBot.sendMessage(sendChannelId, elements, referrer, sendOptions)
+        result = await targetBot.sendMessage(sendChannelId, outboundElements, referrer, sendOptions)
       }
 
       logInfo(

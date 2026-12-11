@@ -9,6 +9,7 @@ import {
   encodeChannelId,
   encodeStringId,
   normalizeMediaUrl,
+  normalizeQQMediaTextElements,
   oneBotMessageToElements,
   parseCQCode,
   resetFallbackIdMaps,
@@ -692,5 +693,93 @@ test('get_msg restores platform ID for adapters implementing getMessage and conv
   assert.equal(resp.time, 1_700_001_000)
   assert.equal(resp.raw_message, 'hello from guild')
   assert.equal(typeof resp.group_id, 'number')
+})
+
+test('QQ platform reorders single-image text+image messages to image-before-text for single-bubble delivery', async () => {
+  resetFallbackIdMaps()
+  const mapper = new MessageIdMapper()
+  const passiveCache = new PassiveReplyCache({ ttlMs: 290_000 })
+  const sentOnQQ: any[][] = []
+  const sentOnGuild: any[][] = []
+
+  const mockQQBot: any = {
+    platform: 'qq',
+    selfId: '102030405',
+    async sendMessage(_channelId: string, elements: any[]) {
+      sentOnQQ.push(elements)
+      return ['ROBOT1.0_COMBINED_1']
+    },
+  }
+  const mockGuildBot: any = {
+    platform: 'qqguild',
+    selfId: '900001',
+    async sendMessage(_channelId: string, elements: any[]) {
+      sentOnGuild.push(elements)
+      return ['GUILD_SPLIT_1']
+    },
+  }
+
+  // Unit check: SteamWatcherX style [text, newline, img] -> [img, trimmed text]
+  const reordered = normalizeQQMediaTextElements([
+    h.text('WASTED- 正在玩 OBS Studio'),
+    h.text('\n'),
+    h.image('data:image/png;base64,iVBORw0KGgo='),
+  ])
+  assert.equal(reordered.length, 2)
+  assert.equal(reordered[0].type, 'img')
+  assert.equal(reordered[1].type, 'text')
+  assert.equal(reordered[1].attrs.content, 'WASTED- 正在玩 OBS Studio')
+
+  // Preserves leading quote element before image and text
+  const withQuote = normalizeQQMediaTextElements([
+    h.quote('ROBOT1.0_ORIG'),
+    h.text('caption\n'),
+    h.image('https://example.com/a.png'),
+  ])
+  assert.deepEqual(withQuote.map(e => e.type), ['quote', 'img', 'text'])
+  assert.equal(withQuote[2].attrs.content, 'caption')
+
+  // Multi-image or video+text stays untouched
+  const multiImg = [h.text('a'), h.image('https://example.com/1.png'), h.image('https://example.com/2.png')]
+  assert.deepEqual(normalizeQQMediaTextElements(multiImg), multiImg)
+  const withVideo = [h.text('a'), h.video('https://example.com/v.mp4')]
+  assert.deepEqual(normalizeQQMediaTextElements(withVideo), withVideo)
+
+  // Integration check through send_group_msg on qq vs qqguild
+  const ctxQQ = createMockContext([mockQQBot])
+  const groupQQ = await encodeChannelId('GROUP_STEAM_1', ctxQQ)
+  const handlersQQ = createMessageHandlers(ctxQQ, {
+    selfId: '123456789',
+    messageIdMapper: mapper,
+    passiveReplyCache: passiveCache,
+  })
+  await handlersQQ.send_group_msg({
+    group_id: groupQQ,
+    message: [
+      { type: 'text', data: { text: 'WASTED- 正在玩 OBS Studio\n' } },
+      { type: 'image', data: { file: 'base64://iVBORw0KGgo=' } },
+    ],
+  }, { authorized: true, selfId: '123456789' })
+  assert.equal(sentOnQQ.length, 1)
+  assert.deepEqual(sentOnQQ[0].map(e => e.type), ['img', 'text'])
+  assert.equal(sentOnQQ[0][1].attrs.content, 'WASTED- 正在玩 OBS Studio')
+
+  // qqguild uses text-before-image and must NOT reorder
+  const ctxGuild = createMockContext([mockGuildBot])
+  const groupGuild = await encodeChannelId('GUILD_STEAM_1', ctxGuild)
+  const handlersGuild = createMessageHandlers(ctxGuild, {
+    selfId: '123456789',
+    messageIdMapper: mapper,
+    passiveReplyCache: passiveCache,
+  })
+  await handlersGuild.send_group_msg({
+    group_id: groupGuild,
+    message: [
+      { type: 'text', data: { text: 'WASTED- 正在玩 OBS Studio\n' } },
+      { type: 'image', data: { file: 'base64://iVBORw0KGgo=' } },
+    ],
+  }, { authorized: true, selfId: '123456789' })
+  assert.equal(sentOnGuild.length, 1)
+  assert.deepEqual(sentOnGuild[0].map(e => e.type), ['text', 'img'])
 })
 
