@@ -1,19 +1,27 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { h } from 'koishi'
 import { MessageIdMapper, isPositiveInt32 } from '../src/message-id-mapper'
 import { EntityCache, PassiveReplyCache } from '../src/passive-reply-cache'
 import {
+  buildQQMarkdownTextImageElements,
   decodeChannelId,
   decodeStringId,
   encodeChannelId,
   encodeStringId,
+  escapeQQMarkdown,
   normalizeMediaUrl,
   normalizeQQMediaTextElements,
   oneBotMessageToElements,
   parseCQCode,
   resetFallbackIdMaps,
   sessionToOneBotEvent,
+  shouldUseQQMarkdownLayout,
+  supportsQQMarkdownImageAdapter,
 } from '../src/utils'
 import { createMessageHandlers } from '../src/action/handlers/message'
 import { createGroupHandlers } from '../src/action/handlers/group'
@@ -749,11 +757,12 @@ test('QQ platform reorders single-image text+image messages to image-before-text
   const withVideo = [h.text('a'), h.video('https://example.com/v.mp4')]
   assert.deepEqual(normalizeQQMediaTextElements(withVideo), withVideo)
 
-  // Integration check through send_group_msg on qq vs qqguild
+  // Integration check through send_group_msg on qq (explicit media layout) vs qqguild
   const ctxQQ = createMockContext([mockQQBot])
   const groupQQ = await encodeChannelId('GROUP_STEAM_1', ctxQQ)
   const handlersQQ = createMessageHandlers(ctxQQ, {
     selfId: '123456789',
+    qqTextImageLayout: 'media',
     messageIdMapper: mapper,
     passiveReplyCache: passiveCache,
   })
@@ -773,6 +782,7 @@ test('QQ platform reorders single-image text+image messages to image-before-text
   const groupGuild = await encodeChannelId('GUILD_STEAM_1', ctxGuild)
   const handlersGuild = createMessageHandlers(ctxGuild, {
     selfId: '123456789',
+    qqTextImageLayout: 'media',
     messageIdMapper: mapper,
     passiveReplyCache: passiveCache,
   })
@@ -785,5 +795,217 @@ test('QQ platform reorders single-image text+image messages to image-before-text
   }, { authorized: true, selfId: '123456789' })
   assert.equal(sentOnGuild.length, 1)
   assert.deepEqual(sentOnGuild[0].map(e => e.type), ['text', 'img'])
+})
+
+const TINY_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+
+test('QQ markdown layout preserves plugin order (text-first -> markdown, image-first -> native media, mixed -> exact order)', async () => {
+  resetFallbackIdMaps()
+  const tmpDir = mkdtempSync(join(tmpdir(), 'onebot-md-test-'))
+  try {
+    const pngPath = join(tmpDir, 'steam-card.png')
+    writeFileSync(pngPath, Buffer.from(TINY_PNG_BASE64, 'base64'))
+    const fileUrl = pathToFileURL(pngPath).href
+
+    // 1. Image-before-text (single image): keep native msg_type:7 without Markdown
+    assert.equal(
+      shouldUseQQMarkdownLayout([h.image(fileUrl), h.text('图片在上，文字在下')]),
+      false,
+    )
+    // Pure text / pure image: never Markdown
+    assert.equal(shouldUseQQMarkdownLayout([h.text('only text')]), false)
+    assert.equal(shouldUseQQMarkdownLayout([h.image(fileUrl)]), false)
+
+    // 2. Text-before-image (SteamWatcherX style): use Markdown with local file:// converted to data URI
+    assert.equal(
+      shouldUseQQMarkdownLayout([h.text('WASTED- 正在玩 OBS Studio\n'), h.image(fileUrl)]),
+      true,
+    )
+    const builtTextFirst = await buildQQMarkdownTextImageElements([
+      h.quote('ROBOT1.0_QUOTE_1'),
+      h.text('WASTED- 正在玩 OBS Studio\n'),
+      h.image(fileUrl),
+    ])
+    assert.ok(builtTextFirst)
+    assert.deepEqual(builtTextFirst.map(e => e.type), ['quote', 'markdown'])
+    assert.equal(builtTextFirst[0].attrs.id, 'ROBOT1.0_QUOTE_1')
+    assert.deepEqual(builtTextFirst[1].children.map((c: any) => c.type), ['text', 'img'])
+    assert.equal(builtTextFirst[1].children[0].attrs.content, `${escapeQQMarkdown('WASTED- 正在玩 OBS Studio')}\n`)
+    assert.equal(builtTextFirst[1].children[1].attrs.src, `data:image/png;base64,${TINY_PNG_BASE64}`)
+
+    // 3. Interleaved text -> img -> text -> img keeps exact plugin order
+    const builtMixed = await buildQQMarkdownTextImageElements([
+      h.text('第一行'),
+      h.image(fileUrl),
+      h.text('中间说明'),
+      h.image(`data:image/png;base64,${TINY_PNG_BASE64}`),
+    ])
+    assert.ok(builtMixed)
+    assert.equal(builtMixed.length, 1)
+    assert.equal(builtMixed[0].type, 'markdown')
+    assert.deepEqual(builtMixed[0].children.map((c: any) => c.type), ['text', 'img', 'text', 'img'])
+    assert.equal(builtMixed[0].children[0].attrs.content, '第一行\n')
+    assert.equal(builtMixed[0].children[2].attrs.content, '\n中间说明\n')
+
+    // 4. End-to-end send_group_msg with adapter-qq-crack style bot
+    const sentPayloads: any[][] = []
+    class CrackMessageEncoder {
+      appendMarkdown() {}
+      async renderMarkdownDataImages() { return false }
+    }
+    class CrackQQBot {
+      static MessageEncoder = CrackMessageEncoder
+      platform = 'qq'
+      selfId = '7064422950'
+      async sendMessage(_channelId: string, elements: any[]) {
+        sentPayloads.push(elements)
+        return [`ROBOT1.0_MD_${sentPayloads.length}`]
+      }
+    }
+
+    const crackBot = new CrackQQBot()
+    assert.equal(supportsQQMarkdownImageAdapter(crackBot), true)
+
+    const ctx = createMockContext([crackBot])
+    const groupId = await encodeChannelId('GROUP_MD_1', ctx)
+    const handlers = createMessageHandlers(ctx, {
+      selfId: '123456789',
+      qqTextImageLayout: 'markdown',
+      messageIdMapper: new MessageIdMapper(),
+      passiveReplyCache: new PassiveReplyCache({ ttlMs: 290_000 }),
+    })
+
+    // Case A: text before image -> sent as <markdown> (text above image)
+    await handlers.send_group_msg({
+      group_id: groupId,
+      message: [
+        { type: 'text', data: { text: 'WASTED- 正在玩 OBS Studio\n' } },
+        { type: 'image', data: { file: fileUrl } },
+      ],
+    }, { authorized: true, selfId: '123456789' })
+    assert.equal(sentPayloads.length, 1)
+    assert.equal(sentPayloads[0].length, 1)
+    assert.equal(sentPayloads[0][0].type, 'markdown')
+    assert.deepEqual(sentPayloads[0][0].children.map((c: any) => c.type), ['text', 'img'])
+
+    // Case B: image before text -> sent natively as [img, text] without Markdown
+    await handlers.send_group_msg({
+      group_id: groupId,
+      message: [
+        { type: 'image', data: { file: fileUrl } },
+        { type: 'text', data: { text: '图片在上文字在下' } },
+      ],
+    }, { authorized: true, selfId: '123456789' })
+    assert.equal(sentPayloads.length, 2)
+    assert.deepEqual(sentPayloads[1].map(e => e.type), ['img', 'text'])
+    assert.equal(sentPayloads[1][1].attrs.content, '图片在上文字在下')
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('QQ markdown layout falls back cleanly to msg_type:7 on failure or standard @satorijs/adapter-qq', async () => {
+  resetFallbackIdMaps()
+  const dataUri = `base64://${TINY_PNG_BASE64}`
+
+  // 1. Markdown send failure triggers automatic fallback to msg_type:7 [img, text]
+  const attempts: any[][] = []
+  const failingMarkdownBot: any = {
+    platform: 'qq',
+    selfId: '7064422951',
+    async sendMessage(_channelId: string, elements: any[]) {
+      attempts.push(elements)
+      if (elements.some(el => el.type === 'markdown')) {
+        const err: any = new Error('')
+        err.errors = [new Error('QQ 消息发送失败 [40034005] markdown not allowed')]
+        throw err
+      }
+      return ['ROBOT1.0_FALLBACK_OK']
+    },
+  }
+  const ctxFail = createMockContext([failingMarkdownBot])
+  const groupFail = await encodeChannelId('GROUP_MD_FALLBACK', ctxFail)
+  const handlersFail = createMessageHandlers(ctxFail, {
+    selfId: '123456789',
+    qqTextImageLayout: 'markdown',
+    messageIdMapper: new MessageIdMapper(),
+    passiveReplyCache: new PassiveReplyCache({ ttlMs: 290_000 }),
+  })
+
+  const res = await handlersFail.send_group_msg({
+    group_id: groupFail,
+    message: [
+      { type: 'text', data: { text: 'WASTED- 正在玩 OBS Studio\n' } },
+      { type: 'image', data: { file: dataUri } },
+    ],
+  }, { authorized: true, selfId: '123456789' })
+  assert.ok(isPositiveInt32(res.message_id))
+  assert.equal(attempts.length, 2)
+  assert.equal(attempts[0][0].type, 'markdown')
+  assert.deepEqual(attempts[1].map(e => e.type), ['img', 'text'])
+  assert.equal(attempts[1][1].attrs.content, 'WASTED- 正在玩 OBS Studio')
+
+  // 2. Standard @satorijs/adapter-qq (no renderMarkdownDataImages) skips <markdown> directly
+  const stdSent: any[][] = []
+  class OfficialQQEncoder {
+    ensureMarkdown() {}
+  }
+  class OfficialQQBot {
+    static MessageEncoder = OfficialQQEncoder
+    platform = 'qq'
+    selfId = '7064422952'
+    async sendMessage(_channelId: string, elements: any[]) {
+      stdSent.push(elements)
+      return ['ROBOT1.0_OFFICIAL_OK']
+    }
+  }
+  const officialBot = new OfficialQQBot()
+  assert.equal(supportsQQMarkdownImageAdapter(officialBot), false)
+
+  const ctxStd = createMockContext([officialBot])
+  const groupStd = await encodeChannelId('GROUP_MD_STD', ctxStd)
+  const handlersStd = createMessageHandlers(ctxStd, {
+    selfId: '123456789',
+    qqTextImageLayout: 'markdown',
+    messageIdMapper: new MessageIdMapper(),
+    passiveReplyCache: new PassiveReplyCache({ ttlMs: 290_000 }),
+  })
+  await handlersStd.send_group_msg({
+    group_id: groupStd,
+    message: [
+      { type: 'text', data: { text: 'WASTED- 正在玩 OBS Studio\n' } },
+      { type: 'image', data: { file: dataUri } },
+    ],
+  }, { authorized: true, selfId: '123456789' })
+  assert.equal(stdSent.length, 1)
+  assert.deepEqual(stdSent[0].map(e => e.type), ['img', 'text'])
+
+  // 3. Explicit 'original' mode leaves elements untouched
+  const origSent: any[][] = []
+  const origBot: any = {
+    platform: 'qq',
+    selfId: '7064422953',
+    async sendMessage(_channelId: string, elements: any[]) {
+      origSent.push(elements)
+      return ['ROBOT1.0_ORIG_OK']
+    },
+  }
+  const ctxOrig = createMockContext([origBot])
+  const groupOrig = await encodeChannelId('GROUP_MD_ORIG', ctxOrig)
+  const handlersOrig = createMessageHandlers(ctxOrig, {
+    selfId: '123456789',
+    qqTextImageLayout: 'original',
+    messageIdMapper: new MessageIdMapper(),
+    passiveReplyCache: new PassiveReplyCache({ ttlMs: 290_000 }),
+  })
+  await handlersOrig.send_group_msg({
+    group_id: groupOrig,
+    message: [
+      { type: 'text', data: { text: 'Hello\n' } },
+      { type: 'image', data: { file: dataUri } },
+    ],
+  }, { authorized: true, selfId: '123456789' })
+  assert.equal(origSent.length, 1)
+  assert.deepEqual(origSent[0].map(e => e.type), ['text', 'img'])
 })
 

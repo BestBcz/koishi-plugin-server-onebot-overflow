@@ -1,4 +1,4 @@
-import { OneBotMessage, CQCode } from './types'
+import { OneBotMessage, CQCode, QQTextImageLayout } from './types'
 import { logInfo, loggerError } from './index'
 import {
   defaultMessageIdMapper,
@@ -13,7 +13,8 @@ import {
   PassiveReplyEntry,
 } from './passive-reply-cache'
 import { h, Session } from 'koishi'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { readFile } from 'node:fs/promises'
 
 const PURE_NON_NEGATIVE_INT_RE = /^\d+$/
 const CANONICAL_POSITIVE_INT_RE = /^[1-9]\d{0,15}$/
@@ -99,6 +100,7 @@ export interface SendWithSessionOptions {
   passiveReplyCache?: PassiveReplyCache
   hasExplicitReply?: boolean
   explicitReplyMessageId?: string
+  qqTextImageLayout?: QQTextImageLayout
 }
 
 export function generateId(): string {
@@ -1149,6 +1151,263 @@ async function resolveTargetBot(
   return nonOneBot || bots[0] || null
 }
 
+const QQ_MARKDOWN_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+const QQ_MARKDOWN_ESCAPE_RE = /([\\`*_[\]~(#!>-])/g
+
+export function escapeQQMarkdown(val: string): string {
+  return val.replace(QQ_MARKDOWN_ESCAPE_RE, '\\$&')
+}
+
+export function detectImageMimeFromBuffer(bytes: Buffer): string | null {
+  if (!bytes || bytes.length < 4) return null
+  if (
+    bytes.length >= 8
+    && bytes[0] === 0x89
+    && bytes[1] === 0x50
+    && bytes[2] === 0x4e
+    && bytes[3] === 0x47
+    && bytes[4] === 0x0d
+    && bytes[5] === 0x0a
+    && bytes[6] === 0x1a
+    && bytes[7] === 0x0a
+  ) {
+    return 'image/png'
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg'
+  }
+  if (bytes.length >= 6) {
+    const header6 = bytes.subarray(0, 6).toString('ascii')
+    if (header6 === 'GIF87a' || header6 === 'GIF89a') {
+      return 'image/gif'
+    }
+  }
+  if (
+    bytes.length >= 12
+    && bytes.subarray(0, 4).toString('ascii') === 'RIFF'
+    && bytes.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp'
+  }
+  return null
+}
+
+/**
+ * Checks whether the target QQ bot's `MessageEncoder` supports `koishi-plugin-adapter-qq-crack`'s
+ * `<markdown>` + `data:image/...;base64,...` (`/v2/media-images`) rendering.
+ * Standard `@satorijs/adapter-qq` ignores `<markdown>` elements and would otherwise emit
+ * raw escaped text split across multiple messages.
+ */
+export function supportsQQMarkdownImageAdapter(bot: any): boolean {
+  if (!bot || bot.platform !== 'qq') return false
+  const encoderProto = bot.constructor?.MessageEncoder?.prototype
+  if (encoderProto) {
+    return typeof encoderProto.renderMarkdownDataImages === 'function'
+      || typeof encoderProto.appendMarkdown === 'function'
+  }
+  return true
+}
+
+/**
+ * Resolves a `data:image/...`, `file://...`, or `http(s)://...` image source into a clean
+ * `data:image/<mime>;base64,...` URI compatible with `adapter-qq-crack`'s `/v2/media-images` uploader.
+ */
+export async function resolveImageToDataUri(src: string, ctx?: any): Promise<string | null> {
+  if (typeof src !== 'string') return null
+  const trimmed = src.trim()
+  if (!trimmed) return null
+
+  const dataMatch = /^data:image\/[\w.+-]+;base64,([\s\S]+)$/i.exec(trimmed)
+  if (dataMatch) {
+    const cleanedB64 = dataMatch[1].replace(/\s+/g, '')
+    if (!cleanedB64 || !/^[A-Za-z0-9+/=]+$/.test(cleanedB64)) return null
+    if (cleanedB64.length > Math.ceil(QQ_MARKDOWN_IMAGE_MAX_BYTES / 3) * 4) return null
+    const bytes = Buffer.from(cleanedB64, 'base64')
+    if (bytes.length === 0 || bytes.length > QQ_MARKDOWN_IMAGE_MAX_BYTES) return null
+    const mime = detectImageMimeFromBuffer(bytes)
+    if (!mime) return null
+    return `data:${mime};base64,${cleanedB64}`
+  }
+
+  let bytes: Buffer | null = null
+  try {
+    if (/^file:\/\//i.test(trimmed)) {
+      const localPath = fileURLToPath(trimmed)
+      bytes = await readFile(localPath)
+    } else if (/^https?:\/\//i.test(trimmed)) {
+      if (ctx?.http && typeof ctx.http.file === 'function') {
+        const file = await ctx.http.file(trimmed)
+        if (file?.data) {
+          bytes = Buffer.from(file.data)
+        }
+      }
+      if (!bytes && typeof fetch === 'function') {
+        const response = await fetch(trimmed, {
+          signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+            ? AbortSignal.timeout(15_000)
+            : undefined,
+        })
+        if (!response.ok) return null
+        const contentLength = Number(response.headers.get('content-length') || 0)
+        if (contentLength > QQ_MARKDOWN_IMAGE_MAX_BYTES) return null
+        bytes = Buffer.from(await response.arrayBuffer())
+      }
+    }
+  } catch (error) {
+    logInfo(
+      '[onebot:qq-markdown] Failed to read image source for Markdown conversion (%s): %s',
+      trimmed.slice(0, 120),
+      error instanceof Error ? error.message : String(error),
+    )
+    return null
+  }
+
+  if (!bytes || bytes.length === 0 || bytes.length > QQ_MARKDOWN_IMAGE_MAX_BYTES) {
+    return null
+  }
+  const mime = detectImageMimeFromBuffer(bytes)
+  if (!mime) {
+    logInfo('[onebot:qq-markdown] Unsupported image format for QQ Markdown upload (%s)', trimmed.slice(0, 120))
+    return null
+  }
+  return `data:${mime};base64,${bytes.toString('base64')}`
+}
+
+/**
+ * Determines whether a mixed text+image message on `platform === 'qq'` requires native Markdown
+ * to preserve the plugin's original element order in a single bubble:
+ * - Single-image `[quote?, img, text...]` (image BEFORE text) is already rendered in exact order
+ *   by QQ's native `msg_type: 7` (MEDIA) bubble, so it returns `false`.
+ * - Text BEFORE image (e.g. `[text, img]`, `[text, img, text]`) or multi-image mixed with text
+ *   cannot be rendered in original order by `msg_type: 7`, so it returns `true`.
+ */
+export function shouldUseQQMarkdownLayout(elements: any[]): boolean {
+  if (!Array.isArray(elements) || elements.length < 2) return false
+
+  let imageCount = 0
+  let hasNonEmptyInline = false
+  let sawInlineBeforeImage = false
+
+  for (const el of elements) {
+    if (!el || typeof el !== 'object') return false
+    const type = el.type
+    if (type === 'quote' || type === 'passive') {
+      continue
+    }
+    if (type === 'img' || type === 'image') {
+      const src = el.attrs?.src || el.attrs?.url
+      if (typeof src !== 'string' || !src.trim()) return false
+      imageCount++
+    } else if (type === 'text') {
+      const hasContent = String(el.attrs?.content ?? '').trim().length > 0
+      if (hasContent) {
+        hasNonEmptyInline = true
+        if (imageCount === 0) {
+          sawInlineBeforeImage = true
+        }
+      }
+    } else if (type === 'at') {
+      hasNonEmptyInline = true
+      if (imageCount === 0) {
+        sawInlineBeforeImage = true
+      }
+    } else if (type === 'br') {
+      continue
+    } else {
+      return false
+    }
+  }
+
+  if (imageCount === 0 || !hasNonEmptyInline) return false
+  if (imageCount === 1 && !sawInlineBeforeImage) return false
+  return true
+}
+
+/**
+ * Converts a mixed text+image element array into `[...controlElements, h('markdown', children)]`
+ * preserving the exact original element order, with images resolved to `data:image/...;base64,...`
+ * URIs so `adapter-qq-crack` uploads them via `/v2/media-images` into a single `msg_type: 2` bubble.
+ * Returns `null` if conversion is unnecessary or any image cannot be resolved.
+ */
+export async function buildQQMarkdownTextImageElements(
+  elements: any[],
+  ctx?: any,
+): Promise<any[] | null> {
+  if (!shouldUseQQMarkdownLayout(elements)) return null
+
+  const controlElements: any[] = []
+  const mdChildren: h[] = []
+  let pendingText = ''
+  let lastWasImage = false
+
+  for (const el of elements) {
+    const type = el.type
+    if (type === 'quote' || type === 'passive') {
+      controlElements.push(el)
+      continue
+    }
+
+    if (type === 'text') {
+      const normalized = String(el.attrs?.content ?? '').replace(/\r\n?/g, '\n')
+      if (!normalized) continue
+      const escaped = escapeQQMarkdown(normalized)
+      if (lastWasImage && pendingText.length === 0 && !escaped.startsWith('\n')) {
+        pendingText += '\n'
+      }
+      pendingText += escaped
+      lastWasImage = false
+      continue
+    }
+
+    if (type === 'br') {
+      pendingText += '\n'
+      lastWasImage = false
+      continue
+    }
+
+    if (type === 'at') {
+      const mention = el.attrs?.type === 'all'
+        ? '@everyone'
+        : (el.attrs?.id ? `<@${el.attrs.id}>` : '')
+      if (!mention) continue
+      if (lastWasImage && pendingText.length === 0) {
+        pendingText += '\n'
+      }
+      pendingText += mention
+      lastWasImage = false
+      continue
+    }
+
+    if (type === 'img' || type === 'image') {
+      const src = String(el.attrs?.src || el.attrs?.url || '')
+      const dataUri = await resolveImageToDataUri(src, ctx)
+      if (!dataUri) return null
+
+      if (pendingText.length > 0) {
+        if (!pendingText.endsWith('\n')) {
+          pendingText += '\n'
+        }
+        mdChildren.push(h.text(pendingText))
+        pendingText = ''
+      } else if (lastWasImage) {
+        mdChildren.push(h.text('\n'))
+      }
+
+      const imgAttrs: Record<string, any> = { src: dataUri }
+      if (el.attrs?.alt) imgAttrs.alt = el.attrs.alt
+      mdChildren.push(h('img', imgAttrs))
+      lastWasImage = true
+    }
+  }
+
+  if (pendingText.length > 0) {
+    mdChildren.push(h.text(pendingText))
+  }
+
+  if (mdChildren.length === 0) return null
+  return [...controlElements, h('markdown', mdChildren)]
+}
+
 /**
  * Both `@satorijs/adapter-qq` and `koishi-plugin-adapter-qq-crack` use an image-before-text
  * (`先图后文`) `QQMessageEncoder`: visiting an `<img>` flushes any preceding text as a separate
@@ -1302,36 +1561,105 @@ export async function sendWithSession(
     const passiveSession = passiveEntry?.session
     const sendOptions = passiveSession ? { session: passiveSession } : undefined
     const referrer = passiveSession?.event?.referrer ?? passiveSession?.guildId
-    const outboundElements = targetBot.platform === 'qq'
-      ? normalizeQQMediaTextElements(elements)
-      : elements
+    const layoutMode: QQTextImageLayout = options.qqTextImageLayout ?? 'markdown'
 
-    try {
-      let result: string | string[]
+    const dispatchQQ = async (payload: any[]): Promise<string | string[]> => {
       if (isPrivate) {
         const realUserId = targetUserId || (targetChannelId.startsWith('private:') ? targetChannelId.slice(8) : targetChannelId)
         if (targetBot.platform === 'qqguild' && passiveSession?.channelId) {
-          result = await targetBot.sendMessage(passiveSession.channelId, outboundElements, referrer, sendOptions)
+          return await targetBot.sendMessage(passiveSession.channelId, payload, referrer, sendOptions)
         } else if (typeof targetBot.sendPrivateMessage === 'function' && realUserId) {
-          result = await targetBot.sendPrivateMessage(realUserId, outboundElements, passiveSession?.guildId, sendOptions)
+          return await targetBot.sendPrivateMessage(realUserId, payload, passiveSession?.guildId, sendOptions)
         } else {
-          result = await targetBot.sendMessage(passiveSession?.channelId || realUserId, outboundElements, referrer, sendOptions)
+          return await targetBot.sendMessage(passiveSession?.channelId || realUserId, payload, referrer, sendOptions)
+        }
+      }
+      const sendChannelId = passiveSession?.channelId || targetChannelId
+      return await targetBot.sendMessage(sendChannelId, payload, referrer, sendOptions)
+    }
+
+    const hasSentResult = (res: any): boolean => {
+      if (Array.isArray(res)) return res.length > 0
+      return Boolean(res)
+    }
+
+    let outboundElements = elements
+    let usedMarkdownLayout = false
+
+    if (targetBot.platform === 'qq') {
+      if (layoutMode === 'markdown' && shouldUseQQMarkdownLayout(elements)) {
+        if (supportsQQMarkdownImageAdapter(targetBot)) {
+          const markdownElements = await buildQQMarkdownTextImageElements(elements, ctx)
+          if (markdownElements) {
+            outboundElements = markdownElements
+            usedMarkdownLayout = true
+            logInfo(
+              '[onebot:qq-markdown] Using native Markdown layout to preserve plugin text/image order (platform=%s)',
+              targetBot.platform,
+            )
+          } else {
+            logInfo('[onebot:qq-markdown] Could not convert image to data URI, falling back to msg_type:7 media layout')
+            outboundElements = normalizeQQMediaTextElements(elements)
+          }
+        } else {
+          logInfo('[onebot:qq-markdown] Target QQ adapter does not support <markdown> image upload, using msg_type:7 media layout')
+          outboundElements = normalizeQQMediaTextElements(elements)
+        }
+      } else if (layoutMode === 'media') {
+        outboundElements = normalizeQQMediaTextElements(elements)
+      }
+    }
+
+    const formatError = (err: unknown): string => {
+      if (err && typeof err === 'object') {
+        const msg = (err as any).message
+        const nested = (err as any).errors
+        if (typeof msg === 'string' && msg.trim()) return msg
+        if (Array.isArray(nested) && nested.length > 0) {
+          return nested.map((e: any) => (e instanceof Error ? e.message : String(e))).join('; ')
+        }
+      }
+      return String(err)
+    }
+
+    try {
+      let result: string | string[]
+      if (usedMarkdownLayout) {
+        let markdownFailedReason: string | null = null
+        try {
+          result = await dispatchQQ(outboundElements)
+          if (!hasSentResult(result)) {
+            markdownFailedReason = 'empty send result'
+          }
+        } catch (mdError) {
+          markdownFailedReason = formatError(mdError)
+          result = []
+        }
+
+        if (markdownFailedReason !== null) {
+          usedMarkdownLayout = false
+          logInfo(
+            '[onebot:qq-markdown] Markdown send failed (%s), falling back to msg_type:7 media layout',
+            markdownFailedReason,
+          )
+          const fallbackElements = normalizeQQMediaTextElements(elements)
+          result = await dispatchQQ(fallbackElements)
         }
       } else {
-        const sendChannelId = passiveSession?.channelId || targetChannelId
-        result = await targetBot.sendMessage(sendChannelId, outboundElements, referrer, sendOptions)
+        result = await dispatchQQ(outboundElements)
       }
 
       logInfo(
-        '[onebot:passive-reply] Sent on %s (passive=%s, seqAfter=%s, result=%o)',
+        '[onebot:passive-reply] Sent on %s (passive=%s, markdown=%s, seqAfter=%s, result=%o)',
         targetBot.platform,
         Boolean(passiveSession),
+        usedMarkdownLayout,
         passiveSession?.seq ?? 'n/a',
         result,
       )
       return result
     } catch (error) {
-      const errMsg = error instanceof Error ? error.message : String(error)
+      const errMsg = formatError(error)
       loggerError('QQ official platform send failed (platform=%s, passive=%s): %s', targetBot.platform, Boolean(passiveSession), errMsg)
       if (error instanceof Error && error.stack) {
         logInfo('[onebot:qq-send-error-stack] %s', error.stack)

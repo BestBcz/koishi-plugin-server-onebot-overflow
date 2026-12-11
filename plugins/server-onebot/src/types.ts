@@ -91,6 +91,8 @@ export interface OneBotMessage {
   data: Record<string, any>
 }
 
+export type QQTextImageLayout = 'markdown' | 'media' | 'original'
+
 export interface OneBotHandlerConfig {
   selfId: string
   selfname?: string
@@ -98,6 +100,7 @@ export interface OneBotHandlerConfig {
   appName?: string
   autoPassiveReply?: boolean
   passiveReplyTtl?: number
+  qqTextImageLayout?: QQTextImageLayout
   messageIdMapper?: import('./message-id-mapper').MessageIdMapper
   passiveReplyCache?: import('./passive-reply-cache').PassiveReplyCache
   entityCache?: import('./passive-reply-cache').EntityCache

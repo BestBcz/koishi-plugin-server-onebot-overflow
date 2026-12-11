@@ -88,6 +88,7 @@ async function sendMessage(
       passiveReplyCache,
       hasExplicitReply: Boolean(explicitReplyMessageId),
       explicitReplyMessageId,
+      qqTextImageLayout: config?.qqTextImageLayout ?? 'markdown',
     },
   )
 
