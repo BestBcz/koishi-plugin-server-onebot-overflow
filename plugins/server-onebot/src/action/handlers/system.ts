@@ -1,15 +1,19 @@
-import { ActionHandler, ClientState, VersionInfo, StatusInfo } from '../../types'
-import { logInfo, loggerError, loggerInfo } from '../../../src/index'
+import { ActionHandler, ClientState, OneBotHandlerConfig, VersionInfo, StatusInfo } from '../../types'
+import { logInfo, loggerError, loggerInfo } from '../../index'
 import { BotFinder } from '../../bot-finder'
 import { Context, Universal } from 'koishi'
 
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { getRecentSessions, sessionToOneBotEvent, encodeChannelId, encodeStringId } from '../../utils'
+import { getRecentSessions, sessionToOneBotEvent, encodeChannelId, encodeStringId, toSafeNumericId } from '../../utils'
+import { defaultMessageIdMapper } from '../../message-id-mapper'
+import { defaultPassiveReplyCache } from '../../passive-reply-cache'
 
-export function createSystemHandlers(ctx: Context, config?: { selfId: string, appName?: string, groupname?: string }, botFinder?: BotFinder): Record<string, ActionHandler> {
+export function createSystemHandlers(ctx: Context, config?: OneBotHandlerConfig, botFinder?: BotFinder): Record<string, ActionHandler> {
 
   const finder = botFinder || new BotFinder(ctx)
+  const messageIdMapper = config?.messageIdMapper ?? defaultMessageIdMapper
+  const passiveReplyCache = config?.passiveReplyCache ?? defaultPassiveReplyCache
 
 
   let packageInfo: { name?: string; version?: string } = {}
@@ -25,7 +29,7 @@ export function createSystemHandlers(ctx: Context, config?: { selfId: string, ap
 
     get_version_info: async (params: {}, clientState: ClientState) => {
       return {
-        app_name: config?.appName || packageInfo.name.replace('koishi-plugin-', '') || 'server-onebot',
+        app_name: config?.appName || packageInfo.name?.replace('koishi-plugin-', '') || 'server-onebot',
         app_version: packageInfo.version || '1.0.0',
         protocol_version: 'v11',
         runtime_version: process.version,
@@ -35,7 +39,12 @@ export function createSystemHandlers(ctx: Context, config?: { selfId: string, ap
 
 
     get_status: async (params: {}, clientState: ClientState) => {
-      const bot = await finder.findBot(params, clientState)
+      let bot: any = null
+      try {
+        bot = await finder.findBot(params, clientState)
+      } catch {
+        bot = ctx.bots[0] || null
+      }
 
       return {
         online: bot ? bot.status === Universal.Status.ONLINE : false,
@@ -200,11 +209,6 @@ export function createSystemHandlers(ctx: Context, config?: { selfId: string, ap
     mark_msg_as_read: async (params: {
       message_id: string | number
     }, clientState: ClientState) => {
-      const bot = await finder.findBot(params, clientState)
-      if (!bot) {
-        throw new Error('Bot not found')
-      }
-
       return {}
     },
 
@@ -374,18 +378,17 @@ export function createSystemHandlers(ctx: Context, config?: { selfId: string, ap
       message_seq?: number
       group_id: string | number
     }, clientState: ClientState) => {
-      const recentSessions = getRecentSessions()
+      const recentSessions = getRecentSessions(passiveReplyCache)
       const messages = []
 
 
       let targetEncodedGroupId = null
       try {
-
-        if (typeof params.group_id === 'number') {
-          targetEncodedGroupId = params.group_id
+        const directNumeric = toSafeNumericId(params.group_id, -1)
+        if (directNumeric > 0) {
+          targetEncodedGroupId = directNumeric
         } else {
-
-          targetEncodedGroupId = await encodeChannelId(params.group_id.toString(), ctx)
+          targetEncodedGroupId = await encodeChannelId(String(params.group_id ?? ''), ctx)
         }
       } catch (error) {
         loggerError('Error encoding group_id:', error)
@@ -403,7 +406,9 @@ export function createSystemHandlers(ctx: Context, config?: { selfId: string, ap
 
 
             if (encodedGroupId && targetEncodedGroupId && encodedGroupId === targetEncodedGroupId) {
-              const oneBotEvent = await sessionToOneBotEvent(session, ctx, config?.selfId)
+              const oneBotEvent = await sessionToOneBotEvent(session, ctx, config?.selfId, {
+                messageIdMapper,
+              })
               if (oneBotEvent) {
 
                 if (oneBotEvent.message_type === 'group') {
@@ -434,18 +439,17 @@ export function createSystemHandlers(ctx: Context, config?: { selfId: string, ap
       user_id: string | number
       message_seq?: number
     }, clientState: ClientState) => {
-      const recentSessions = getRecentSessions()
+      const recentSessions = getRecentSessions(passiveReplyCache)
       const messages = []
 
 
       let targetEncodedUserId = null
       try {
-
-        if (typeof params.user_id === 'number') {
-          targetEncodedUserId = params.user_id
+        const directNumeric = toSafeNumericId(params.user_id, -1)
+        if (directNumeric > 0) {
+          targetEncodedUserId = directNumeric
         } else {
-
-          targetEncodedUserId = await encodeStringId(params.user_id.toString(), ctx)
+          targetEncodedUserId = await encodeStringId(String(params.user_id ?? ''), ctx)
         }
       } catch (error) {
         loggerError('Error encoding user_id:', error)
@@ -462,7 +466,9 @@ export function createSystemHandlers(ctx: Context, config?: { selfId: string, ap
 
 
             if (encodedUserId && targetEncodedUserId && encodedUserId === targetEncodedUserId) {
-              const oneBotEvent = await sessionToOneBotEvent(session, ctx, config?.selfId)
+              const oneBotEvent = await sessionToOneBotEvent(session, ctx, config?.selfId, {
+                messageIdMapper,
+              })
               if (oneBotEvent) {
 
                 if (oneBotEvent.message_type === 'private') {

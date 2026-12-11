@@ -91,19 +91,31 @@ export interface OneBotMessage {
   data: Record<string, any>
 }
 
+export interface OneBotHandlerConfig {
+  selfId: string
+  selfname?: string
+  groupname?: string
+  appName?: string
+  autoPassiveReply?: boolean
+  passiveReplyTtl?: number
+  messageIdMapper?: import('./message-id-mapper').MessageIdMapper
+  passiveReplyCache?: import('./passive-reply-cache').PassiveReplyCache
+  entityCache?: import('./passive-reply-cache').EntityCache
+}
+
 export interface OneBotMessageEvent extends OneBotEvent {
   type: 'message'
-  message_id: string
-  user_id: string
+  message_id: number | string
+  user_id: number | string
   message: OneBotMessage[]
   alt_message: string
   sender: {
-    user_id: string
+    user_id: number | string
     nickname: string
     card?: string
     role?: 'owner' | 'admin' | 'member'
   }
-  group_id?: string
+  group_id?: number | string
 }
 
 
@@ -158,6 +170,7 @@ export interface CQCode {
 
 
 export interface UserInfo {
+  group_id?: string | number
   user_id: string | number
   nickname: string
   sex?: 'male' | 'female' | 'unknown'
@@ -167,6 +180,11 @@ export interface UserInfo {
   level?: string
   role?: 'owner' | 'admin' | 'member'
   title?: string
+  join_time?: number
+  last_sent_time?: number
+  unfriendly?: boolean
+  card_changeable?: boolean
+  shut_up_timestamp?: number
 }
 
 
@@ -230,6 +248,6 @@ export interface ElementToSegmentMap {
   audio: { file: string, url?: string }
   video: { file: string, url?: string }
   face: { id: string }
-  reply: { id: string }
+  reply: { id: number | string }
   [key: string]: Record<string, any>
 }

@@ -6,6 +6,7 @@ import {
   OneBotRequestContext,
 } from '../types'
 import { logInfo, loggerError, loggerInfo } from '../index'
+import { createLifecycleEvent } from '../utils'
 import { Context } from 'koishi'
 import { WebSocket } from 'ws'
 
@@ -63,11 +64,22 @@ export class WebSocketServer {
       const clientInfo = this.getClientInfo(socket)
       loggerInfo('OneBot WebSocket client connected: %s (selfId: %s)', clientInfo, selfId)
 
+      if (socket.readyState === WebSocket.OPEN) {
+        try {
+          socket.send(JSON.stringify(createLifecycleEvent(selfId, 'koishi', 'connect')))
+        } catch (error) {
+          loggerError('Failed to send initial lifecycle event to forward WebSocket client:', error)
+        }
+      }
+
       socket.on('message', async (data) => {
         try {
           await this.handleMessage(socket, client, data.toString(), selfId)
         } catch (error) {
           loggerError('Unhandled forward WebSocket message error: %s', error instanceof Error ? error.message : String(error))
+          if (error instanceof Error && error.stack) {
+            logInfo('[onebot:forward-ws-stack] %s', error.stack)
+          }
         }
       })
 

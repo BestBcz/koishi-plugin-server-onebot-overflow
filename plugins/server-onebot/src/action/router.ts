@@ -6,6 +6,7 @@ import {
   OneBotActionError,
   OneBotActionRequest,
   OneBotActionResponse,
+  OneBotHandlerConfig,
   OneBotRequestContext,
   RegisterActionOptions,
 } from '../types'
@@ -24,7 +25,7 @@ export class ActionRouter implements OneBotActionDispatcher {
 
   constructor(
     private ctx: Context,
-    private config?: { selfId: string, selfname?: string, groupname?: string, appName?: string },
+    private config?: OneBotHandlerConfig,
   ) {
     this.setupHandlers()
   }
@@ -179,6 +180,9 @@ export class ActionRouter implements OneBotActionDispatcher {
 
   private toErrorResponse(error: any, echo?: string): OneBotActionResponse {
     if (error instanceof OneBotActionError) {
+      if (error.stack) {
+        logInfo('[onebot:action-error-stack] %s', error.stack)
+      }
       return {
         status: 'failed',
         retcode: error.retcode,
@@ -189,6 +193,10 @@ export class ActionRouter implements OneBotActionDispatcher {
     }
 
     const message = error instanceof Error ? error.message : String(error)
+    loggerError('[onebot:action-error] %s', message)
+    if (error instanceof Error && error.stack) {
+      logInfo('[onebot:action-error-stack] %s', error.stack)
+    }
     return {
       status: 'failed',
       retcode: 1400,

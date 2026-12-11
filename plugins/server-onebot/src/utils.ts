@@ -1,309 +1,752 @@
-import { OneBotMessage, OneBotNoticeEvent, OneBotRequestEvent, CQCode } from './types'
-import { logInfo, loggerError, loggerInfo } from './index'
+import { OneBotMessage, CQCode } from './types'
+import { logInfo, loggerError } from './index'
+import {
+  defaultMessageIdMapper,
+  MessageIdMapper,
+  MessageIdMetadata,
+} from './message-id-mapper'
+import {
+  defaultPassiveReplyCache,
+  extractMemberRole,
+  isQQOfficialPlatform,
+  PassiveReplyCache,
+  PassiveReplyEntry,
+} from './passive-reply-cache'
 import { h, Session } from 'koishi'
+import { pathToFileURL } from 'node:url'
 
+const PURE_NON_NEGATIVE_INT_RE = /^\d+$/
+const CANONICAL_POSITIVE_INT_RE = /^[1-9]\d{0,15}$/
+const FALLBACK_ID_START = 1_000_000_000
+const FALLBACK_MAP_MAX_SIZE = 50000
 
-const recentSessionsMap = new Map<string, {
-  session: any,
-  timestamp: number,
-  channelId: string,
-  userId: string | null,
-  isPrivate: boolean,
-  platform: string,
-  selfId: string
-}>()
+/**
+ * Small bounded bidirectional fallback ID table used only when a non-numeric string ID
+ * (such as an unbound QQ OpenID) cannot be found in Koishi's `binding` / `bindingchannel` tables.
+ */
+class FallbackNumericIdMap {
+  private strToNum = new Map<string, number>()
+  private numToStr = new Map<number, string>()
+  private nextId = FALLBACK_ID_START
 
+  encode(str: string): number {
+    const existing = this.strToNum.get(str)
+    if (existing !== undefined) {
+      this.touch(str, existing)
+      return existing
+    }
+    while (this.numToStr.has(this.nextId)) {
+      this.nextId++
+    }
+    const id = this.nextId++
+    if (this.strToNum.size >= FALLBACK_MAP_MAX_SIZE) {
+      const oldestKey = this.strToNum.keys().next().value as string | undefined
+      if (oldestKey !== undefined) {
+        const oldestNum = this.strToNum.get(oldestKey)
+        this.strToNum.delete(oldestKey)
+        if (oldestNum !== undefined) this.numToStr.delete(oldestNum)
+      }
+    }
+    this.strToNum.set(str, id)
+    this.numToStr.set(id, str)
+    return id
+  }
 
+  decode(num: number): string | undefined {
+    const str = this.numToStr.get(num)
+    if (str !== undefined) {
+      this.touch(str, num)
+    }
+    return str
+  }
 
+  clear(): void {
+    this.strToNum.clear()
+    this.numToStr.clear()
+    this.nextId = FALLBACK_ID_START
+  }
+
+  private touch(str: string, num: number): void {
+    this.strToNum.delete(str)
+    this.strToNum.set(str, num)
+    this.numToStr.delete(num)
+    this.numToStr.set(num, str)
+  }
+}
+
+const fallbackUserIdMap = new FallbackNumericIdMap()
+const fallbackChannelIdMap = new FallbackNumericIdMap()
+const channelEncodeInflight = new Map<string, Promise<number>>()
+let channelCreateChain: Promise<void> = Promise.resolve()
+
+export interface SessionEventOptions {
+  messageIdMapper?: MessageIdMapper
+}
+
+export interface ElementsToOneBotOptions {
+  selfId?: string
+  botUserId?: string
+  messageIdMapper?: MessageIdMapper
+}
+
+export interface OneBotToElementsOptions {
+  autoEscape?: boolean
+  messageIdMapper?: MessageIdMapper
+}
+
+export interface SendWithSessionOptions {
+  autoPassiveReply?: boolean
+  passiveReplyCache?: PassiveReplyCache
+  hasExplicitReply?: boolean
+  explicitReplyMessageId?: string
+}
 
 export function generateId(): string {
   return Math.random().toString(36).substring(2) + Date.now().toString(36)
 }
 
+/**
+ * Strictly converts a string or number to a non-negative safe integer (`int64` JSON safe range).
+ * Unlike `parseInt`, strings with trailing non-digits (e.g. hex OpenIDs like `"9A8B..."`) are rejected.
+ */
+export function toSafeNumericId(value: string | number | null | undefined, fallback = 0): number {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 0 ? value : fallback
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (PURE_NON_NEGATIVE_INT_RE.test(trimmed)) {
+      const parsed = Number(trimmed)
+      if (Number.isSafeInteger(parsed) && parsed >= 0) {
+        return parsed
+      }
+    }
+  }
+  return fallback
+}
 
+/**
+ * Normalizes `self_id` into a JSON `number` (`int64` safe).
+ * Pure numeric strings are converted directly; non-numeric IDs are mapped deterministically.
+ */
+export function normalizeSelfId(selfId?: string | number | null): number {
+  const parsed = toSafeNumericId(selfId, -1)
+  if (parsed > 0) return parsed
+  if (selfId === undefined || selfId === null || String(selfId).trim() === '') return 0
 
+  const str = String(selfId)
+  let hash = 0
+  for (let i = 0; i < str.length; i++) {
+    hash = ((hash * 31) + str.charCodeAt(i)) >>> 0
+  }
+  return 100_000_000 + (hash % 899_999_999)
+}
 
-export async function sessionToOneBotEvent(session: Session, ctx: any, configSelfId?: string): Promise<any | null> {
+/**
+ * Converts a timestamp (milliseconds, seconds, ISO string, or Date) into an integer Unix timestamp in seconds.
+ */
+export function toUnixSeconds(timestamp?: number | string | Date | null): number {
+  let numeric: number
+  if (timestamp instanceof Date) {
+    numeric = timestamp.getTime()
+  } else if (typeof timestamp === 'string') {
+    const asNum = Number(timestamp)
+    numeric = Number.isFinite(asNum) ? asNum : Date.parse(timestamp)
+  } else if (typeof timestamp === 'number') {
+    numeric = timestamp
+  } else {
+    numeric = Date.now()
+  }
+
+  if (!Number.isFinite(numeric) || numeric <= 0) {
+    return Math.floor(Date.now() / 1000)
+  }
+  // Treat values < 1e11 as already in seconds (covers dates up to year 5138)
+  return numeric < 1e11 ? Math.floor(numeric) : Math.floor(numeric / 1000)
+}
+
+function escapeCQText(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/\[/g, '&#91;')
+    .replace(/\]/g, '&#93;')
+}
+
+function escapeCQParam(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/\[/g, '&#91;')
+    .replace(/\]/g, '&#93;')
+    .replace(/,/g, '&#44;')
+}
+
+function unescapeCQ(text: string): string {
+  return text
+    .replace(/&#44;/g, ',')
+    .replace(/&#91;/g, '[')
+    .replace(/&#93;/g, ']')
+    .replace(/&amp;/g, '&')
+}
+
+export function oneBotSegmentsToRawMessage(segments: OneBotMessage[]): string {
+  const parts: string[] = []
+  for (const segment of segments) {
+    if (!segment || !segment.type) continue
+    if (segment.type === 'text') {
+      parts.push(String(segment.data?.text ?? ''))
+      continue
+    }
+    const entries = Object.entries(segment.data || {})
+      .filter(([, value]) => value !== undefined && value !== null && String(value) !== '')
+      .map(([key, value]) => `${key}=${escapeCQParam(String(value))}`)
+    parts.push(entries.length > 0 ? `[CQ:${segment.type},${entries.join(',')}]` : `[CQ:${segment.type}]`)
+  }
+  return parts.join('')
+}
+
+function detectMimeFromBase64(base64: string, defaultMimeType: string): string {
+  if (defaultMimeType.startsWith('image/')) {
+    if (base64.startsWith('iVBORw0KGgo')) return 'image/png'
+    if (base64.startsWith('/9j/')) return 'image/jpeg'
+    if (base64.startsWith('R0lGOD')) return 'image/gif'
+    if (base64.startsWith('UklGR')) return 'image/webp'
+    if (base64.startsWith('Qk')) return 'image/bmp'
+    return defaultMimeType
+  }
+  if (defaultMimeType.startsWith('audio/')) {
+    if (base64.startsWith('IyFTSUxL')) return 'audio/amr'
+    if (base64.startsWith('UklGR')) return 'audio/wav'
+    if (base64.startsWith('T2dnUw')) return 'audio/ogg'
+    if (base64.startsWith('SUQz') || base64.startsWith('//')) return 'audio/mpeg'
+    return defaultMimeType
+  }
+  return defaultMimeType
+}
+
+/**
+ * Normalizes OneBot media `file` / `url` values (`base64://`, `data:`, `http(s)://`, `file://`, or local paths)
+ * into a URL format understood by Koishi & `@satorijs/adapter-qq`.
+ */
+export function normalizeMediaUrl(
+  rawUrl: string | undefined | null,
+  defaultMimeType: string,
+  detectMime = true,
+): string {
+  if (!rawUrl || typeof rawUrl !== 'string') return ''
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return ''
+
+  if (trimmed.startsWith('base64://')) {
+    const cleaned = trimmed.slice('base64://'.length).replace(/\s+/g, '')
+    const mimeType = detectMime ? detectMimeFromBase64(cleaned, defaultMimeType) : defaultMimeType
+    return `data:${mimeType};base64,${cleaned}`
+  }
+
+  if (trimmed.startsWith('data:')) {
+    const base64Marker = ';base64,'
+    const idx = trimmed.indexOf(base64Marker)
+    if (idx !== -1) {
+      const header = trimmed.slice(0, idx + base64Marker.length)
+      const body = trimmed.slice(idx + base64Marker.length).replace(/\s+/g, '')
+      return `${header}${body}`
+    }
+    return trimmed
+  }
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed
+  }
+
+  if (trimmed.startsWith('file://')) {
+    // Normalize Windows paths such as `file://C:\foo\bar.png` or `file://C:/foo/bar.png`
+    const rest = trimmed.slice('file://'.length)
+    if (/^[a-zA-Z]:[\\/]/.test(rest)) {
+      return pathToFileURL(rest.replace(/\//g, '\\')).href
+    }
+    if (/^\/[a-zA-Z]:\\/.test(rest)) {
+      return pathToFileURL(rest.slice(1)).href
+    }
+    return trimmed
+  }
+
+  // Raw Windows drive path (e.g. `C:\path\to\file.png`) or POSIX absolute path (`/tmp/file.png`)
+  if (/^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith('/')) {
+    try {
+      return pathToFileURL(trimmed).href
+    } catch {
+      return trimmed
+    }
+  }
+
+  return trimmed
+}
+
+export async function sessionToOneBotEvent(
+  session: Session,
+  ctx: any,
+  configSelfId?: string,
+  options: SessionEventOptions = {},
+): Promise<any | null> {
+  const mapper = options.messageIdMapper ?? defaultMessageIdMapper
   const baseEvent = {
-    time: Math.floor((session.timestamp || Date.now()) / 1000),
-    self_id: configSelfId ? (parseInt(configSelfId) || configSelfId) : (parseInt(session.selfId) || session.selfId),
+    time: toUnixSeconds(session.timestamp),
+    self_id: normalizeSelfId(configSelfId || session.selfId),
   }
 
   switch (session.type) {
     case 'message':
     case 'message-created':
-      return await createMessageEvent(session, baseEvent, ctx, configSelfId)
+      return await createMessageEvent(session, baseEvent, ctx, configSelfId, mapper)
 
     case 'friend-request':
-      return createFriendRequestEvent(session, baseEvent, configSelfId)
+      return await createFriendRequestEvent(session, baseEvent, ctx)
 
     case 'guild-member-request':
-      return createGroupRequestEvent(session, baseEvent, configSelfId)
+      return await createGroupRequestEvent(session, baseEvent, ctx)
 
     case 'message-deleted':
-      return createMessageDeleteEvent(session, baseEvent, configSelfId)
+      return await createMessageDeleteEvent(session, baseEvent, ctx, mapper)
 
     case 'guild-member-added':
     case 'guild-member-deleted':
-      return createMemberChangeEvent(session, baseEvent, configSelfId)
+    case 'guild-member-removed':
+      return await createMemberChangeEvent(session, baseEvent, ctx)
 
     default:
       return null
   }
 }
 
+async function createMessageEvent(
+  session: Session,
+  baseEvent: { time: number; self_id: number },
+  ctx: any,
+  configSelfId: string | undefined,
+  mapper: MessageIdMapper,
+): Promise<any> {
+  const isGroupMessage = !session.isDirect && Boolean(session.guildId || session.channelId)
+  const userId = await encodeStringId(session.userId || '', ctx)
+  const isQQ = isQQOfficialPlatform(session.platform)
 
+  const messageSegments = await elementsToOneBotMessage(session.elements || [], ctx, session.platform, {
+    selfId: session.selfId,
+    botUserId: (session as any).bot?.user?.id,
+    messageIdMapper: mapper,
+  })
 
+  // Prepend reply segment when Koishi exposes quoted message on `session.quote`
+  const quoteId = session.quote?.id || (session.quote as any)?.messageId
+  if (quoteId && !messageSegments.some(seg => seg.type === 'reply')) {
+    const mappedQuoteId = mapper.toNumeric(String(quoteId), {
+      channelId: session.channelId || session.guildId,
+      guildId: session.guildId,
+      isDirect: session.isDirect,
+      platform: session.platform,
+      selfId: session.selfId,
+    })
+    messageSegments.unshift({
+      type: 'reply',
+      data: { id: mappedQuoteId },
+    })
+  }
 
-async function createMessageEvent(session: Session, baseEvent: any, ctx: any, configSelfId?: string): Promise<any> {
+  let rawMessage: string
+  if (isQQ) {
+    const builtRaw = oneBotSegmentsToRawMessage(messageSegments)
+    const strippedRaw = typeof (session as any).stripped?.content === 'string'
+      ? (session as any).stripped.content.replace(/^[\s\u200b]+/, '')
+      : ''
+    rawMessage = builtRaw || strippedRaw
+  } else {
+    rawMessage = String(session.content ?? oneBotSegmentsToRawMessage(messageSegments) ?? '')
+  }
 
-  const isGroupMessage = !session.isDirect && (session.guildId || session.channelId)
+  const nickname = String(
+    session.author?.nick ||
+    session.author?.name ||
+    (session as any).username ||
+    session.userId ||
+    '',
+  )
+  const card = String(session.author?.nick || '')
+  const role = getMemberRole(session)
 
-  const userId = await encodeStringId(session.userId, ctx)
+  const sender = {
+    user_id: userId,
+    nickname,
+    card,
+    sex: 'unknown',
+    age: 0,
+    area: '',
+    level: '0',
+    role,
+    title: '',
+  }
 
+  const meta: MessageIdMetadata = {
+    channelId: session.channelId || session.guildId || (session.isDirect ? session.userId : ''),
+    guildId: session.guildId,
+    userId: session.userId,
+    isDirect: Boolean(session.isDirect),
+    platform: session.platform,
+    selfId: session.selfId,
+    timestamp: baseEvent.time,
+    messageType: isGroupMessage ? 'group' : 'private',
+    rawMessage,
+    message: messageSegments,
+    sender,
+  }
 
-  const useStripped = session.platform === 'qq' || session.platform === 'qqguild'
-  const rawMessage = useStripped
-    ? (session.stripped?.content || session.content || '')
-    : (session.content || '')
+  const messageId = mapper.toNumeric(session.messageId, meta)
 
   const event: any = {
     post_type: 'message',
     message_type: isGroupMessage ? 'group' : 'private',
     sub_type: isGroupMessage ? 'normal' : 'friend',
-    message_id: parseInt(session.messageId) || session.messageId || generateId(),
+    message_id: messageId,
     user_id: userId,
-    message: await elementsToOneBotMessage(session.elements || [], ctx, session.platform),
+    message: messageSegments,
     raw_message: rawMessage,
     font: 0,
-    sender: {
-      user_id: userId,
-      nickname: session.author?.nick || session.author?.name || session.userId,
-      card: session.author?.nick || '',
-      sex: 'unknown',
-      age: 0,
-      area: '',
-      level: '0',
-      role: getMemberRole(session),
-      title: '',
-    },
-    time: Math.floor((session.timestamp || Date.now()) / 1000),
-    self_id: configSelfId ? (parseInt(configSelfId) || configSelfId) : (parseInt(session.selfId) || session.selfId),
+    sender,
+    time: baseEvent.time,
+    self_id: normalizeSelfId(configSelfId || session.selfId),
   }
 
-
   if (isGroupMessage) {
-    const groupId = session.guildId || session.channelId
+    const groupId = session.guildId || session.channelId || ''
     event.group_id = await encodeChannelId(groupId, ctx)
   }
 
   return event
 }
 
-
-
-
-function createFriendRequestEvent(session: Session, baseEvent: any, configSelfId?: string): any {
+async function createFriendRequestEvent(session: Session, baseEvent: any, ctx: any): Promise<any> {
+  const userId = await encodeStringId(session.userId || '', ctx)
   return {
     ...baseEvent,
     post_type: 'request',
     request_type: 'friend',
     sub_type: '',
-    user_id: parseInt(session.userId) || session.userId,
-    comment: session.content || '',
-    flag: session.messageId || generateId(),
+    user_id: userId,
+    comment: String(session.content || ''),
+    flag: String(session.messageId || generateId()),
   }
 }
 
-
-
-
-function createGroupRequestEvent(session: Session, baseEvent: any, configSelfId?: string): any {
+async function createGroupRequestEvent(session: Session, baseEvent: any, ctx: any): Promise<any> {
+  const userId = await encodeStringId(session.userId || '', ctx)
+  const groupId = await encodeChannelId(session.guildId || session.channelId || '', ctx)
   return {
     ...baseEvent,
     post_type: 'request',
     request_type: 'group',
     sub_type: 'add',
-    user_id: parseInt(session.userId) || session.userId,
-    group_id: parseInt(session.guildId) || session.guildId,
-    comment: session.content || '',
-    flag: session.messageId || generateId(),
+    user_id: userId,
+    group_id: groupId,
+    comment: String(session.content || ''),
+    flag: String(session.messageId || generateId()),
   }
 }
 
+async function createMessageDeleteEvent(
+  session: Session,
+  baseEvent: any,
+  ctx: any,
+  mapper: MessageIdMapper,
+): Promise<any> {
+  const userId = await encodeStringId(session.userId || '', ctx)
+  const operatorId = await encodeStringId(session.operatorId || session.userId || '', ctx)
+  const messageId = mapper.toNumeric(session.messageId, {
+    channelId: session.channelId || session.guildId,
+    guildId: session.guildId,
+    userId: session.userId,
+    isDirect: Boolean(session.isDirect),
+    platform: session.platform,
+    selfId: session.selfId,
+  })
+  const groupKey = session.guildId || session.channelId
+  const groupPart = (!session.isDirect && groupKey)
+    ? { group_id: await encodeChannelId(groupKey, ctx) }
+    : {}
 
-
-
-function createMessageDeleteEvent(session: Session, baseEvent: any, configSelfId?: string): any {
   return {
     ...baseEvent,
     post_type: 'notice',
     notice_type: session.isDirect ? 'friend_recall' : 'group_recall',
     sub_type: '',
-    user_id: parseInt(session.userId) || session.userId,
-    operator_id: parseInt(session.operatorId || session.userId) || (session.operatorId || session.userId),
-    message_id: parseInt(session.messageId) || session.messageId,
-    ...(session.guildId && !session.isDirect ? {
-      group_id: parseInt(session.guildId) || session.guildId,
-    } : {}),
+    user_id: userId,
+    operator_id: operatorId,
+    message_id: messageId,
+    ...groupPart,
   }
 }
 
+async function createMemberChangeEvent(session: Session, baseEvent: any, ctx: any): Promise<any> {
+  const userId = await encodeStringId(session.userId || '', ctx)
+  const operatorId = await encodeStringId(session.operatorId || session.userId || '', ctx)
+  const groupId = await encodeChannelId(session.guildId || session.channelId || '', ctx)
+  const isAdded = session.type === 'guild-member-added'
 
-
-
-function createMemberChangeEvent(session: Session, baseEvent: any, configSelfId?: string): any {
   return {
     ...baseEvent,
     post_type: 'notice',
-    notice_type: session.type === 'guild-member-added' ? 'group_increase' : 'group_decrease',
-    sub_type: session.subtype || '',
-    user_id: parseInt(session.userId) || session.userId,
-    operator_id: parseInt(session.operatorId || session.userId) || (session.operatorId || session.userId),
-    group_id: parseInt(session.guildId) || session.guildId,
+    notice_type: isAdded ? 'group_increase' : 'group_decrease',
+    sub_type: String(session.subtype || (isAdded ? 'approve' : 'leave')),
+    user_id: userId,
+    operator_id: operatorId,
+    group_id: groupId,
   }
 }
 
-
-
-
 function getMemberRole(session: Session): 'owner' | 'admin' | 'member' {
-  if (session.author?.roles?.some(role => String(role) === 'owner')) return 'owner'
-  if (session.author?.roles?.some(role => String(role) === 'admin')) return 'admin'
-  return 'member'
+  return extractMemberRole(session.author?.roles)
 }
 
-
-
-
-export async function elementsToOneBotMessage(elements: h[], ctx: any, platform?: string): Promise<OneBotMessage[]> {
+export async function elementsToOneBotMessage(
+  elements: h[],
+  ctx: any,
+  platform?: string,
+  options: ElementsToOneBotOptions = {},
+): Promise<OneBotMessage[]> {
   const result: OneBotMessage[] = []
+  const mapper = options.messageIdMapper ?? defaultMessageIdMapper
+  const isQQ = isQQOfficialPlatform(platform)
 
-  for (const element of elements) {
+  const selfIds = new Set<string>()
+  if (options.selfId) selfIds.add(String(options.selfId))
+  if (options.botUserId) selfIds.add(String(options.botUserId))
 
-    if ((platform === 'qq' || platform === 'qqguild') && element.type === 'at' && element.attrs.type !== 'all') {
+  let hasEmittedContent = false
+  let trimLeadingSpaceOnNextText = isQQ
+
+  for (const element of elements || []) {
+    if (!element) continue
+
+    if (isQQ && element.type === 'at' && element.attrs?.type !== 'all') {
+      const targetId = element.attrs?.id !== undefined && element.attrs?.id !== null
+        ? String(element.attrs.id)
+        : ''
+      const isBotMention = selfIds.size > 0
+        ? selfIds.has(targetId)
+        : !hasEmittedContent
+
+      if (isBotMention) {
+        if (!hasEmittedContent) {
+          trimLeadingSpaceOnNextText = true
+        }
+        continue
+      }
+    }
+
+    if (element.type === 'text') {
+      let text = String(element.attrs?.content ?? element.children?.join('') ?? '')
+      if (isQQ && trimLeadingSpaceOnNextText) {
+        text = text.replace(/^[\s\u200b]+/, '')
+        trimLeadingSpaceOnNextText = false
+        if (!text) {
+          continue
+        }
+      }
+      result.push({
+        type: 'text',
+        data: { text },
+      })
+      if (text.length > 0) {
+        hasEmittedContent = true
+      }
       continue
     }
 
-    const segment = await elementToSegment(element, ctx)
+    const segment = await elementToSegment(element, ctx, mapper)
     if (segment) {
       result.push(segment)
+      hasEmittedContent = true
+      trimLeadingSpaceOnNextText = false
     }
   }
 
   return result
 }
 
-
-
-
-async function elementToSegment(element: h, ctx: any): Promise<OneBotMessage | null> {
+async function elementToSegment(
+  element: h,
+  ctx: any,
+  mapper: MessageIdMapper = defaultMessageIdMapper,
+): Promise<OneBotMessage | null> {
   switch (element.type) {
     case 'text':
       return {
         type: 'text',
-        data: { text: element.attrs.content || element.children?.join('') || '' }
+        data: { text: String(element.attrs?.content ?? element.children?.join('') ?? '') },
       }
 
     case 'at':
-      if (element.attrs.type === 'all') {
+      if (element.attrs?.type === 'all') {
         return { type: 'at', data: { qq: 'all' } }
       } else {
-        const encodedId = await encodeStringId(element.attrs.id, ctx)
+        const rawId = element.attrs?.id !== undefined && element.attrs?.id !== null
+          ? String(element.attrs.id)
+          : ''
+        const encodedId = rawId ? await encodeStringId(rawId, ctx) : 0
         return {
           type: 'at',
           data: {
-            qq: encodedId || element.attrs.id,
-            name: element.attrs.name || ''
-          }
+            qq: encodedId > 0 ? String(encodedId) : rawId,
+            name: String(element.attrs?.name || ''),
+          },
         }
       }
 
     case 'img':
-    case 'image':
+    case 'image': {
+      const src = String(element.attrs?.src || element.attrs?.url || '')
       return {
         type: 'image',
         data: {
-          file: element.attrs.src || element.attrs.url,
-          url: element.attrs.src || element.attrs.url
-        }
+          file: src,
+          url: src,
+        },
       }
+    }
 
-    case 'audio':
+    case 'audio': {
+      const src = String(element.attrs?.src || element.attrs?.url || '')
       return {
         type: 'record',
         data: {
-          file: element.attrs.src || element.attrs.url,
-          url: element.attrs.src || element.attrs.url
-        }
+          file: src,
+          url: src,
+        },
       }
+    }
 
-    case 'video':
+    case 'video': {
+      const src = String(element.attrs?.src || element.attrs?.url || '')
       return {
         type: 'video',
         data: {
-          file: element.attrs.src || element.attrs.url,
-          url: element.attrs.src || element.attrs.url
-        }
+          file: src,
+          url: src,
+        },
       }
+    }
 
     case 'face':
       return {
         type: 'face',
-        data: { id: element.attrs.id || '0' }
+        data: { id: String(element.attrs?.id ?? '0') },
       }
 
-    case 'reply':
-      return {
-        type: 'reply',
-        data: { id: element.attrs.id }
+    case 'emoji': {
+      const rawId = element.attrs?.id !== undefined && element.attrs?.id !== null
+        ? String(element.attrs.id)
+        : ''
+      if (rawId && PURE_NON_NEGATIVE_INT_RE.test(rawId)) {
+        return {
+          type: 'face',
+          data: { id: rawId },
+        }
       }
-
-    default:
-
       return {
         type: 'text',
-        data: { text: `[${element.type}]` }
+        data: { text: String(element.attrs?.name || '[emoji]') },
+      }
+    }
+
+    case 'reply':
+    case 'quote': {
+      const rawId = element.attrs?.id
+      if (rawId === undefined || rawId === null || String(rawId).trim() === '') {
+        return null
+      }
+      const mappedId = mapper.toNumeric(String(rawId))
+      return {
+        type: 'reply',
+        data: { id: mappedId },
+      }
+    }
+
+    default:
+      return {
+        type: 'text',
+        data: { text: `[${element.type}]` },
       }
   }
 }
 
-
-
-
-export async function oneBotMessageToElements(message: string | OneBotMessage[], ctx: any): Promise<h[]> {
+/**
+ * Inspects an outbound OneBot message payload (array or CQ-code string) to determine whether
+ * it explicitly contains a `reply` segment, returning its restored platform message ID if so.
+ */
+export function extractExplicitReplyId(
+  message: string | OneBotMessage[],
+  mapper: MessageIdMapper = defaultMessageIdMapper,
+  autoEscape = false,
+): string | undefined {
+  let segments: OneBotMessage[]
   if (typeof message === 'string') {
-    return [h.text(message)]
+    if (autoEscape || !message.includes('[CQ:')) return undefined
+    segments = cqCodeToOneBotMessage(parseCQCode(message))
+  } else if (Array.isArray(message)) {
+    segments = message
+  } else {
+    return undefined
   }
 
+  for (const seg of segments) {
+    if (seg?.type === 'reply' && seg.data?.id !== undefined && seg.data?.id !== null) {
+      const resolved = mapper.resolvePlatformId(seg.data.id)
+      if (resolved) return resolved
+    }
+  }
+  return undefined
+}
 
-  const hasForwardNodes = message.some(seg => seg.type === 'node')
+export async function oneBotMessageToElements(
+  message: string | OneBotMessage[],
+  ctx: any,
+  options: OneBotToElementsOptions = {},
+): Promise<h[]> {
+  const mapper = options.messageIdMapper ?? defaultMessageIdMapper
+
+  if (typeof message === 'string') {
+    if (options.autoEscape || !message.includes('[CQ:')) {
+      return [h.text(message)]
+    }
+    const parsedSegments = cqCodeToOneBotMessage(parseCQCode(message))
+    return oneBotMessageToElements(parsedSegments, ctx, { ...options, autoEscape: true })
+  }
+
+  if (!Array.isArray(message)) {
+    return []
+  }
+
+  const hasForwardNodes = message.some(seg => seg?.type === 'node')
 
   if (hasForwardNodes) {
-
     const messageElements: h[] = []
 
     for (const segment of message) {
+      if (!segment) continue
       if (segment.type === 'node') {
-        const nodeElements = await processForwardNode(segment, ctx)
+        const nodeElements = await processForwardNode(segment, ctx, mapper)
         messageElements.push(...nodeElements)
       } else {
-
-        const element = await segmentToElement(segment, ctx)
+        const element = await segmentToElement(segment, ctx, mapper)
         if (element) {
           messageElements.push(element)
         }
       }
     }
 
-
     return [h('figure', messageElements)]
   }
 
-
   const elements: h[] = []
   for (const segment of message) {
-    const element = await segmentToElement(segment, ctx)
+    if (!segment) continue
+    const element = await segmentToElement(segment, ctx, mapper)
     if (element) {
       elements.push(element)
     }
@@ -312,254 +755,298 @@ export async function oneBotMessageToElements(message: string | OneBotMessage[],
   return elements
 }
 
-
-
-
-
-
-
-
-async function processForwardNode(segment: OneBotMessage, ctx: any): Promise<h[]> {
+async function processForwardNode(
+  segment: OneBotMessage,
+  ctx: any,
+  mapper: MessageIdMapper = defaultMessageIdMapper,
+): Promise<h[]> {
   const nodeData = segment.data
 
   if (!nodeData) {
     return []
   }
 
-
   if (nodeData.content) {
-
-    const contentElements = await oneBotMessageToElements(nodeData.content, ctx)
-
+    const contentElements = await oneBotMessageToElements(nodeData.content, ctx, {
+      messageIdMapper: mapper,
+    })
 
     const attrs: Record<string, any> = {}
 
-
     if (nodeData.uin || nodeData.user_id) {
       const userId = nodeData.uin || nodeData.user_id
-
       const decodedUserId = await decodeStringId(userId, ctx)
-      attrs.userId = decodedUserId || userId
+      attrs.userId = decodedUserId || String(userId)
     }
-
 
     if (nodeData.name || nodeData.nickname) {
-      attrs.nickname = nodeData.name || nodeData.nickname
+      attrs.nickname = String(nodeData.name || nodeData.nickname)
     }
 
-
     return [h('message', attrs, contentElements)]
-  }
-
-  else if (nodeData.id) {
-    logInfo('Forward node with message id is not fully supported: %s', nodeData.id)
-    return [h.text(`[ ID: ${nodeData.id}]`)]
+  } else if (nodeData.id !== undefined && nodeData.id !== null) {
+    const restoredId = mapper.resolvePlatformId(nodeData.id)
+    logInfo('Forward node with message id is not fully supported: %s (restored=%s)', nodeData.id, restoredId)
+    return [h.text(`[ ID: ${restoredId}]`)]
   }
 
   return []
 }
 
-
-
-
-function convertBase64Url(url: string, mimeType: string): string {
-  if (url && url.startsWith('base64://')) {
-    const base64Data = url.slice(9)
-    return `data:${mimeType};base64,${base64Data}`
-  }
-  return url
-}
-
-
-
-
 export async function encodeStringId(stringId: string, ctx: any): Promise<number> {
-  try {
-
-    const bindings = await ctx.database.get('binding', {
-      pid: stringId,
-    })
-
-    if (bindings.length > 0) {
-
-      return bindings[0].aid
-    } else {
-      return null
-    }
-  } catch (error) {
-    loggerError('Error in encodeStringId:', error)
-    return null
+  if (stringId === undefined || stringId === null || String(stringId).trim() === '') {
+    return 0
   }
-}
+  const normalized = String(stringId)
 
-
-
-
-export async function decodeStringId(id: number | string, ctx: any): Promise<string> {
-  let aid: number
-
-
-  if (typeof id === 'string') {
-
-    aid = parseInt(id, 10)
-
-    if (isNaN(aid) || aid.toString() !== id) {
-      return id
-    }
-  } else {
-    aid = id
-
-    if (isNaN(aid)) {
-      return 'unknown'
-    }
-  }
-
-  try {
-
-    const bindings = await ctx.database.get('binding', {
-      aid: aid
-    })
-
-    if (bindings.length > 0) {
-
-      return bindings[0].pid
-    } else {
-      return null
-    }
-  } catch (error) {
-    loggerError('Error in decodeStringId:', error)
-
-    return aid.toString()
-  }
-}
-
-
-
-
-export async function encodeChannelId(channelId: string, ctx: any): Promise<number> {
-  try {
-
-    const bindings = await ctx.database.get('bindingchannel', {
-      channelId: channelId,
-    })
-
-    if (bindings.length > 0) {
-
-      return bindings[0].aid
-    } else {
-
-      const existingChannels = await ctx.database.get('bindingchannel', {})
-      const maxId = existingChannels.length > 0
-        ? Math.max(...existingChannels.map(row => row.aid || 0))
-        : 0
-      const newaid = maxId + 1
-
-      await ctx.database.create('bindingchannel', {
-        channelId: channelId,
-        aid: newaid,
-        createdAt: new Date(),
-        updatedAt: new Date(),
+  if (ctx?.database && typeof ctx.database.get === 'function') {
+    try {
+      const bindings = await ctx.database.get('binding', {
+        pid: normalized,
       })
 
-      return newaid
+      if (bindings.length > 0 && bindings[0].aid !== undefined && bindings[0].aid !== null) {
+        const aid = toSafeNumericId(bindings[0].aid, -1)
+        if (aid > 0) return aid
+      }
+    } catch (error) {
+      loggerError('Error in encodeStringId:', error)
     }
-  } catch (error) {
-    loggerError('Error in encodeChannelId:', error)
-    return null
   }
+
+  if (CANONICAL_POSITIVE_INT_RE.test(normalized)) {
+    const parsed = Number(normalized)
+    if (Number.isSafeInteger(parsed) && parsed > 0) {
+      return parsed
+    }
+  }
+
+  return fallbackUserIdMap.encode(normalized)
 }
 
+export async function decodeStringId(id: number | string, ctx: any): Promise<string> {
+  if (id === undefined || id === null) return ''
 
-
-
-export async function decodeChannelId(id: number | string, ctx: any): Promise<string> {
   let aid: number
-
-
   if (typeof id === 'string') {
-
-    aid = parseInt(id, 10)
-
-    if (isNaN(aid) || aid.toString() !== id) {
-      return id
+    const trimmed = id.trim()
+    if (!PURE_NON_NEGATIVE_INT_RE.test(trimmed)) {
+      return trimmed
+    }
+    aid = Number(trimmed)
+    if (!Number.isSafeInteger(aid)) {
+      return trimmed
     }
   } else {
     aid = id
-
-    if (isNaN(aid)) {
+    if (!Number.isSafeInteger(aid)) {
       return 'unknown'
     }
   }
 
-  try {
+  if (ctx?.database && typeof ctx.database.get === 'function') {
+    try {
+      const bindings = await ctx.database.get('binding', {
+        aid,
+      })
 
-    const bindings = await ctx.database.get('bindingchannel', {
-      aid: aid
-    })
-
-    if (bindings.length > 0) {
-
-      return bindings[0].channelId
-    } else {
-      return null
+      if (bindings.length > 0 && bindings[0].pid) {
+        return String(bindings[0].pid)
+      }
+    } catch (error) {
+      loggerError('Error in decodeStringId:', error)
     }
-  } catch (error) {
-    loggerError('Error in decodeChannelId:', error)
-
-    return aid.toString()
   }
+
+  const fallback = fallbackUserIdMap.decode(aid)
+  if (fallback !== undefined) {
+    return fallback
+  }
+
+  return String(aid)
 }
 
+export async function encodeChannelId(channelId: string, ctx: any): Promise<number> {
+  if (channelId === undefined || channelId === null || String(channelId).trim() === '') {
+    return 0
+  }
+  const normalized = String(channelId)
 
+  if (ctx?.database && typeof ctx.database.get === 'function') {
+    const inflight = channelEncodeInflight.get(normalized)
+    if (inflight) {
+      return inflight
+    }
 
+    const work = (async (): Promise<number> => {
+      try {
+        const bindings = await ctx.database.get('bindingchannel', {
+          channelId: normalized,
+        })
+        if (bindings.length > 0 && bindings[0].aid !== undefined && bindings[0].aid !== null) {
+          const aid = toSafeNumericId(bindings[0].aid, -1)
+          if (aid > 0) return aid
+        }
 
-async function segmentToElement(segment: OneBotMessage, ctx: any): Promise<h | null> {
+        // Serialize new row creation to prevent unique-key races on concurrent messages
+        let createdAid = 0
+        const prev = channelCreateChain
+        let release!: () => void
+        channelCreateChain = new Promise<void>(resolve => { release = resolve })
+        await prev
+        try {
+          const recheck = await ctx.database.get('bindingchannel', {
+            channelId: normalized,
+          })
+          if (recheck.length > 0 && recheck[0].aid !== undefined && recheck[0].aid !== null) {
+            const aid = toSafeNumericId(recheck[0].aid, -1)
+            if (aid > 0) return aid
+          }
+
+          const existingChannels = await ctx.database.get('bindingchannel', {})
+          const maxId = existingChannels.length > 0
+            ? Math.max(...existingChannels.map((row: any) => toSafeNumericId(row.aid, 0)))
+            : 0
+          createdAid = maxId + 1
+
+          await ctx.database.create('bindingchannel', {
+            channelId: normalized,
+            aid: createdAid,
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          })
+          return createdAid
+        } finally {
+          release()
+        }
+      } catch (error) {
+        loggerError('Error in encodeChannelId:', error)
+        if (CANONICAL_POSITIVE_INT_RE.test(normalized)) {
+          const parsed = Number(normalized)
+          if (Number.isSafeInteger(parsed) && parsed > 0) return parsed
+        }
+        return fallbackChannelIdMap.encode(normalized)
+      } finally {
+        channelEncodeInflight.delete(normalized)
+      }
+    })()
+
+    channelEncodeInflight.set(normalized, work)
+    return work
+  }
+
+  if (CANONICAL_POSITIVE_INT_RE.test(normalized)) {
+    const parsed = Number(normalized)
+    if (Number.isSafeInteger(parsed) && parsed > 0) {
+      return parsed
+    }
+  }
+
+  return fallbackChannelIdMap.encode(normalized)
+}
+
+export async function decodeChannelId(id: number | string, ctx: any): Promise<string> {
+  if (id === undefined || id === null) return ''
+
+  let aid: number
+  if (typeof id === 'string') {
+    const trimmed = id.trim()
+    if (!PURE_NON_NEGATIVE_INT_RE.test(trimmed)) {
+      return trimmed
+    }
+    aid = Number(trimmed)
+    if (!Number.isSafeInteger(aid)) {
+      return trimmed
+    }
+  } else {
+    aid = id
+    if (!Number.isSafeInteger(aid)) {
+      return 'unknown'
+    }
+  }
+
+  if (ctx?.database && typeof ctx.database.get === 'function') {
+    try {
+      const bindings = await ctx.database.get('bindingchannel', {
+        aid,
+      })
+
+      if (bindings.length > 0 && bindings[0].channelId) {
+        return String(bindings[0].channelId)
+      }
+    } catch (error) {
+      loggerError('Error in decodeChannelId:', error)
+    }
+  }
+
+  const fallback = fallbackChannelIdMap.decode(aid)
+  if (fallback !== undefined) {
+    return fallback
+  }
+
+  return String(aid)
+}
+
+async function segmentToElement(
+  segment: OneBotMessage,
+  ctx: any,
+  mapper: MessageIdMapper = defaultMessageIdMapper,
+): Promise<h | null> {
+  const data = segment.data || {}
   switch (segment.type) {
     case 'text':
-      return h.text(segment.data.text || '')
+      return h.text(String(data.text ?? ''))
 
     case 'at':
-      if (segment.data.qq === 'all') {
+      if (String(data.qq) === 'all') {
         return h('at', { type: 'all' })
       } else {
-
-        const originalUserId = await decodeStringId(segment.data.qq as number, ctx)
-        return h.at(originalUserId || segment.data.qq, { name: segment.data.name })
+        const originalUserId = await decodeStringId(data.qq, ctx)
+        return h.at(originalUserId || String(data.qq || ''), data.name ? { name: String(data.name) } : undefined)
       }
 
-    case 'image':
-      const imageUrl = convertBase64Url(segment.data.file || segment.data.url, 'image/jpeg')
+    case 'image': {
+      const imageUrl = normalizeMediaUrl(data.file || data.url, 'image/png', true)
+      if (!imageUrl) return null
       return h.image(imageUrl)
+    }
 
-    case 'record':
-      const audioUrl = convertBase64Url(segment.data.file || segment.data.url, 'audio/mpeg')
+    case 'record': {
+      const audioUrl = normalizeMediaUrl(data.file || data.url, 'audio/mpeg', true)
+      if (!audioUrl) return null
       return h.audio(audioUrl)
+    }
 
-    case 'video':
-      const videoUrl = convertBase64Url(segment.data.file || segment.data.url, 'video/mp4')
+    case 'video': {
+      const videoUrl = normalizeMediaUrl(data.file || data.url, 'video/mp4', false)
+      if (!videoUrl) return null
       return h.video(videoUrl)
+    }
 
     case 'face':
-      return h('face', { id: segment.data.id })
+      return h('face', { id: String(data.id ?? '0') })
 
-    case 'reply':
-      return h('reply', { id: segment.data.id })
+    case 'reply': {
+      const rawId = data.id
+      if (rawId === undefined || rawId === null || String(rawId).trim() === '') {
+        return null
+      }
+      const restoredId = mapper.resolvePlatformId(rawId)
+      logInfo('[onebot:msg-id] Outbound reply segment id=%s -> platformId=%s', rawId, restoredId)
+      return h.quote(restoredId)
+    }
 
     default:
-
       return h.text(`[${segment.type}]`)
   }
 }
-
-
-
 
 export function createHeartbeatEvent(selfId: string, platform: string, interval: number): any {
   return {
     post_type: 'meta_event',
     meta_event_type: 'heartbeat',
     time: Math.floor(Date.now() / 1000),
-    self_id: parseInt(selfId) || selfId,
+    self_id: normalizeSelfId(selfId),
     status: {
       app_initialized: true,
       app_enabled: true,
@@ -571,9 +1058,80 @@ export function createHeartbeatEvent(selfId: string, platform: string, interval:
   }
 }
 
+async function resolveTargetBot(
+  ctx: any,
+  targetChannelId: string,
+  targetUserId: string | null,
+  selfId?: string,
+  matchedEntry?: PassiveReplyEntry,
+): Promise<any | null> {
+  const bots: any[] = Array.isArray(ctx?.bots)
+    ? ctx.bots
+    : Object.values(ctx?.bots || {})
 
+  if (matchedEntry?.session?.bot) {
+    return matchedEntry.session.bot
+  }
 
+  if (matchedEntry?.selfId) {
+    const byEntry = bots.find(b =>
+      b.selfId === matchedEntry.selfId &&
+      (!matchedEntry.platform || b.platform === matchedEntry.platform),
+    ) || bots.find(b => b.selfId === matchedEntry.selfId)
+    if (byEntry) return byEntry
+  }
 
+  if (selfId) {
+    const bySelf = bots.find(b => b.selfId === selfId)
+    if (bySelf) return bySelf
+  }
+
+  if (ctx?.database && typeof ctx.database.get === 'function') {
+    try {
+      if (targetChannelId) {
+        let channels = await ctx.database.get('channel', { id: targetChannelId })
+        if (channels.length === 0) {
+          channels = await ctx.database.get('channel', { guildId: targetChannelId })
+        }
+        if (channels.length > 0 && channels[0].assignee) {
+          const byAssignee = bots.find(b => b.selfId === channels[0].assignee)
+          if (byAssignee) {
+            logInfo(`Found bot by channel assignee: ${byAssignee.selfId}(${byAssignee.platform})`)
+            return byAssignee
+          }
+        }
+
+        const channelprivates = await ctx.database.get('channelprivate', { channelId: targetChannelId })
+        if (channelprivates.length > 0 && channelprivates[0].botSelfId) {
+          const byPrivate = bots.find(b => b.selfId === channelprivates[0].botSelfId)
+          if (byPrivate) {
+            logInfo(`Found bot by channelprivate: ${byPrivate.selfId}(${byPrivate.platform})`)
+            return byPrivate
+          }
+        }
+      }
+
+      if (targetUserId) {
+        const byUserPrivate = await ctx.database.get('channelprivate', { userId: targetUserId })
+        if (byUserPrivate.length > 0 && byUserPrivate[0].botSelfId) {
+          const bot = bots.find(b => b.selfId === byUserPrivate[0].botSelfId)
+          if (bot) return bot
+        }
+
+        const bindings = await ctx.database.get('binding', { pid: targetUserId })
+        if (bindings.length > 0 && bindings[0].botselfid) {
+          const bot = bots.find(b => b.selfId === bindings[0].botselfid)
+          if (bot) return bot
+        }
+      }
+    } catch (error) {
+      loggerError(`Error querying database for target bot: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  const nonOneBot = bots.find(b => b && b.platform !== 'onebot')
+  return nonOneBot || bots[0] || null
+}
 
 export async function sendWithSession(
   ctx: any,
@@ -581,70 +1139,136 @@ export async function sendWithSession(
   targetUserId: string | null,
   elements: any[],
   isPrivate: boolean = false,
-  selfId?: string
+  selfId?: string,
+  options: SendWithSessionOptions = {},
 ): Promise<string | string[]> {
-  logInfo("=== sendWithSession called ===")
-  logInfo(`targetChannelId: ${targetChannelId}`)
-  logInfo(`targetUserId: ${targetUserId}`)
-  logInfo(`isPrivate: ${isPrivate}`)
-  logInfo(`selfId: ${selfId}`)
-  logInfo("===============================")
+  logInfo('=== sendWithSession called ===')
+  logInfo(`targetChannelId: ${targetChannelId}, targetUserId: ${targetUserId}, isPrivate: ${isPrivate}, selfId: ${selfId}`)
 
+  const cache = options.passiveReplyCache ?? defaultPassiveReplyCache
+  const autoPassiveReply = options.autoPassiveReply !== false
+  const hasExplicitReply = Boolean(options.hasExplicitReply)
+  const now = Date.now()
 
-  const recentSessions = getRecentSessions()
+  const explicitReplyEntry =
+    hasExplicitReply && options.explicitReplyMessageId
+      ? cache.getByMessageId(options.explicitReplyMessageId, now)
+      : undefined
 
+  const latestEntry = cache.getLatest(targetChannelId, targetUserId, isPrivate, now)
+  const targetBot = await resolveTargetBot(
+    ctx,
+    targetChannelId,
+    targetUserId,
+    selfId,
+    explicitReplyEntry || latestEntry,
+  )
 
-  const matchingSessions = findAllMatchingSessions(recentSessions, targetChannelId, targetUserId, isPrivate)
-
-  let matchingSession = null
-  if (matchingSessions.length > 0) {
-
-    const atSelfSessions = matchingSessions.filter(session => session.isAtSelf)
-    if (atSelfSessions.length > 0) {
-
-      atSelfSessions.sort((a, b) => b.timestamp - a.timestamp)
-      matchingSession = atSelfSessions[0]
-    } else {
-
-      matchingSessions.sort((a, b) => b.timestamp - a.timestamp)
-      matchingSession = matchingSessions[0]
-    }
+  if (!targetBot) {
+    throw new Error(`No suitable bot found for sending message${selfId ? ` (requested selfId: ${selfId})` : ''}`)
   }
 
-  if (matchingSession) {
+  const isQQ = isQQOfficialPlatform(targetBot.platform)
+
+  if (isQQ) {
+    let passiveEntry: PassiveReplyEntry | undefined
+    if (hasExplicitReply) {
+      if (explicitReplyEntry) {
+        passiveEntry = explicitReplyEntry
+        logInfo(
+          '[onebot:passive-reply] Explicit reply matched cached session (platform=%s, msgId=%s, age=%dms, seqBefore=%d)',
+          targetBot.platform,
+          explicitReplyEntry.messageId,
+          now - explicitReplyEntry.receivedAt,
+          explicitReplyEntry.session?.seq || 0,
+        )
+      } else {
+        logInfo(
+          '[onebot:passive-reply] Explicit reply provided (msgId=%s), not auto-injecting unrelated latest session',
+          options.explicitReplyMessageId || 'unknown',
+        )
+      }
+    } else if (!autoPassiveReply) {
+      logInfo(
+        '[onebot:passive-reply] Auto passive reply disabled (platform=%s, target=%s)',
+        targetBot.platform,
+        isPrivate ? (targetUserId || targetChannelId) : targetChannelId,
+      )
+    } else if (latestEntry) {
+      passiveEntry = latestEntry
+      logInfo(
+        '[onebot:passive-reply] HIT (platform=%s, type=%s, target=%s, msgId=%s, age=%dms, seqBefore=%d)',
+        targetBot.platform,
+        isPrivate ? 'private' : 'group',
+        isPrivate ? (targetUserId || targetChannelId) : targetChannelId,
+        latestEntry.messageId,
+        now - latestEntry.receivedAt,
+        latestEntry.session?.seq || 0,
+      )
+    } else {
+      logInfo(
+        '[onebot:passive-reply] MISS/EXPIRED (platform=%s, type=%s, target=%s), sending without passive session',
+        targetBot.platform,
+        isPrivate ? 'private' : 'group',
+        isPrivate ? (targetUserId || targetChannelId) : targetChannelId,
+      )
+    }
+
+    const passiveSession = passiveEntry?.session
+    const sendOptions = passiveSession ? { session: passiveSession } : undefined
+    const referrer = passiveSession?.event?.referrer ?? passiveSession?.guildId
+
     try {
-
-      const sessionAge = Date.now() - matchingSession.timestamp
-      const maxAge = 2 * 60 * 1000
-
-      if (sessionAge < maxAge) {
-
-        const result = await matchingSession.session.send(elements)
-        if (result && (Array.isArray(result) ? result.length > 0 : true)) {
-          logInfo('Successfully sent message using session.send (passive message)')
-          return result
+      let result: string | string[]
+      if (isPrivate) {
+        const realUserId = targetUserId || (targetChannelId.startsWith('private:') ? targetChannelId.slice(8) : targetChannelId)
+        if (targetBot.platform === 'qqguild' && passiveSession?.channelId) {
+          result = await targetBot.sendMessage(passiveSession.channelId, elements, referrer, sendOptions)
+        } else if (typeof targetBot.sendPrivateMessage === 'function' && realUserId) {
+          result = await targetBot.sendPrivateMessage(realUserId, elements, passiveSession?.guildId, sendOptions)
+        } else {
+          result = await targetBot.sendMessage(passiveSession?.channelId || realUserId, elements, referrer, sendOptions)
         }
       } else {
-        logInfo(`Session expired (age: ${sessionAge}ms, max: ${maxAge}ms), falling back to active message`)
+        const sendChannelId = passiveSession?.channelId || targetChannelId
+        result = await targetBot.sendMessage(sendChannelId, elements, referrer, sendOptions)
       }
+
+      logInfo(
+        '[onebot:passive-reply] Sent on %s (passive=%s, seqAfter=%s, result=%o)',
+        targetBot.platform,
+        Boolean(passiveSession),
+        passiveSession?.seq ?? 'n/a',
+        result,
+      )
+      return result
     } catch (error) {
-
-      loggerError('Session.send failed, falling back to active message sending:', error.message)
+      const errMsg = error instanceof Error ? error.message : String(error)
+      loggerError('QQ official platform send failed (platform=%s, passive=%s): %s', targetBot.platform, Boolean(passiveSession), errMsg)
+      if (error instanceof Error && error.stack) {
+        logInfo('[onebot:qq-send-error-stack] %s', error.stack)
+      }
+      throw new Error(
+        `QQ platform ${isPrivate ? 'private' : 'group'} messaging failed${passiveSession ? '' : ' (may require msg_id from recent session)'}: ${errMsg}`,
+      )
     }
-
-
-    selfId = matchingSession.selfId
-    logInfo(`Using selfId from matching session: ${selfId}`)
-  } else {
-    logInfo('No matching session found, using active message sending')
   }
 
+  // Non-QQ platforms: retain existing session.send -> sendActiveMessage fallback behavior
+  if (!hasExplicitReply && autoPassiveReply && latestEntry?.session && typeof latestEntry.session.send === 'function') {
+    try {
+      const result = await latestEntry.session.send(elements)
+      if (result && (Array.isArray(result) ? result.length > 0 : true)) {
+        logInfo('Successfully sent message using session.send (passive message)')
+        return result
+      }
+    } catch (error) {
+      loggerError('Session.send failed, falling back to active message sending:', error instanceof Error ? error.message : String(error))
+    }
+  }
 
-  return await sendActiveMessage(ctx, targetChannelId, targetUserId, elements, isPrivate, selfId)
+  return await sendActiveMessage(ctx, targetChannelId, targetUserId, elements, isPrivate, targetBot.selfId, targetBot)
 }
-
-
-
 
 async function sendActiveMessage(
   ctx: any,
@@ -652,55 +1276,11 @@ async function sendActiveMessage(
   targetUserId: string | null,
   elements: any[],
   isPrivate: boolean,
-  selfId?: string
+  selfId?: string,
+  resolvedBot?: any,
 ): Promise<string | string[]> {
-  logInfo("=== sendActiveMessage called ===")
-  logInfo(`selfId: ${selfId}`)
-  logInfo(`Available bots: ${Object.values(ctx.bots).map((b: any) => `${b.selfId}(${b.platform})`).join(', ')}`)
-
-  let targetBot = null
-
-
-  if (selfId) {
-    targetBot = Object.values(ctx.bots).find((b: any) => b.selfId === selfId)
-  }
-
-
-  if (!targetBot && targetChannelId && ctx.database) {
-    try {
-
-      const channels = await ctx.database.get('channel', {
-        id: targetChannelId
-      })
-
-      if (channels.length > 0) {
-        const assignee = channels[0].assignee
-        if (assignee) {
-          targetBot = Object.values(ctx.bots).find((b: any) => b.selfId === assignee)
-          if (targetBot) {
-            logInfo(`Found bot by channel assignee: ${targetBot.selfId}(${targetBot.platform})`)
-          }
-        }
-      }
-
-
-      if (!targetBot) {
-        const channelprivates = await ctx.database.get('channelprivate', {
-          channelId: targetChannelId
-        })
-
-        if (channelprivates.length > 0) {
-          const botSelfId = channelprivates[0].botSelfId
-          targetBot = Object.values(ctx.bots).find((b: any) => b.selfId === botSelfId)
-          if (targetBot) {
-            logInfo(`Found bot by channelprivate: ${targetBot.selfId}(${targetBot.platform})`)
-          }
-        }
-      }
-    } catch (error) {
-      loggerError(`Error querying database: ${error.message}`)
-    }
-  }
+  logInfo('=== sendActiveMessage called ===')
+  const targetBot = resolvedBot || await resolveTargetBot(ctx, targetChannelId, targetUserId, selfId)
 
   if (!targetBot) {
     throw new Error(`No suitable bot found for sending message${selfId ? ` (requested selfId: ${selfId})` : ''}`)
@@ -715,34 +1295,29 @@ async function sendActiveMessage(
   }
 }
 
-
-
-
 async function sendPrivateMessageWithPlatformAdaptation(
   bot: any,
   userId: string,
-  elements: any[]
+  elements: any[],
 ): Promise<string | string[]> {
-
-  if (bot.platform === 'qq') {
+  if (typeof bot.sendPrivateMessage === 'function') {
     try {
-
-      if (bot.sendPrivateMessage) {
-        return await bot.sendPrivateMessage(userId, elements)
+      const result = await bot.sendPrivateMessage(userId, elements)
+      if (result && (Array.isArray(result) ? result.length > 0 : true)) {
+        return result
       }
     } catch (error) {
-
-      loggerError('QQ platform sendPrivateMessage failed:', error.message)
-
-      throw new Error(`QQ platform private messaging failed (may require msg_id from recent session): ${error.message}`)
+      if (isQQOfficialPlatform(bot.platform)) {
+        const msg = error instanceof Error ? error.message : String(error)
+        loggerError('QQ platform sendPrivateMessage failed:', msg)
+        throw new Error(`QQ platform private messaging failed (may require msg_id from recent session): ${msg}`)
+      }
     }
   }
-
 
   const channelFormats = [
     `private:${userId}`,
     userId,
-
   ]
 
   for (const channelId of channelFormats) {
@@ -751,8 +1326,7 @@ async function sendPrivateMessageWithPlatformAdaptation(
       if (result && (Array.isArray(result) ? result.length > 0 : true)) {
         return result
       }
-    } catch (error) {
-
+    } catch {
       continue
     }
   }
@@ -760,35 +1334,28 @@ async function sendPrivateMessageWithPlatformAdaptation(
   throw new Error('Failed to send private message with all methods')
 }
 
-
-
-
 async function sendGroupMessageWithPlatformAdaptation(
   bot: any,
   channelId: string,
-  elements: any[]
+  elements: any[],
 ): Promise<string | string[]> {
-
-  if (bot.platform === 'qq') {
+  if (isQQOfficialPlatform(bot.platform)) {
     try {
-
       if (bot.sendMessage) {
         return await bot.sendMessage(channelId, elements)
       }
     } catch (error) {
-      loggerError('QQ platform group message failed:', error.message)
-
-      throw new Error(`QQ platform active messaging failed (may require msg_id from recent session): ${error.message}`)
+      const msg = error instanceof Error ? error.message : String(error)
+      loggerError('QQ platform group message failed:', msg)
+      throw new Error(`QQ platform active messaging failed (may require msg_id from recent session): ${msg}`)
     }
   }
-
 
   const channelFormats = [
     channelId,
     `public:${channelId}`,
     `group:${channelId}`,
     `channel:${channelId}`,
-
   ]
 
   for (const format of channelFormats) {
@@ -797,7 +1364,7 @@ async function sendGroupMessageWithPlatformAdaptation(
       if (result && (Array.isArray(result) ? result.length > 0 : true)) {
         return result
       }
-    } catch (error) {
+    } catch {
       continue
     }
   }
@@ -805,75 +1372,15 @@ async function sendGroupMessageWithPlatformAdaptation(
   throw new Error('Failed to send group message with all channel formats')
 }
 
-
-
-
 export function storeRecentSession(session: any) {
-  const key = `${session.platform}-${session.selfId}-${session.channelId || session.userId}-${session.messageId || Date.now()}-${Math.random()}`
-  const sessionData = {
-    session,
-    timestamp: Date.now(),
-    channelId: session.channelId,
-    userId: session.userId,
-    isPrivate: session.isDirect || false,
-    platform: session.platform,
-    selfId: session.selfId,
-    isAtSelf: session.stripped?.atSelf || false
-  }
-
-  recentSessionsMap.set(key, sessionData)
-
-
-  const fiveMinutesAgo = Date.now() - (2 * 60 * 1000)
-  for (const [k, v] of recentSessionsMap.entries()) {
-    if (v.timestamp < fiveMinutesAgo) {
-      recentSessionsMap.delete(k)
-    }
-  }
+  defaultPassiveReplyCache.record(session)
 }
 
-
-
-
-export function getRecentSessions() {
-  const fiveMinutesAgo = Date.now() - (2 * 60 * 1000)
-  const recentSessions = []
-
-  for (const [key, sessionData] of recentSessionsMap.entries()) {
-    if (sessionData.timestamp >= fiveMinutesAgo) {
-      recentSessions.push(sessionData)
-    }
-  }
-
-  return recentSessions
-}
-
-
-
-
-function findAllMatchingSessions(
-  recentSessions: any[],
-  targetChannelId: string,
-  targetUserId: string | null,
-  isPrivate: boolean
-) {
-  const matchingSessions = []
-
-  for (const sessionData of recentSessions) {
-    if (isPrivate) {
-
-      if (sessionData.isPrivate && sessionData.userId === targetUserId) {
-        matchingSessions.push(sessionData)
-      }
-    } else {
-
-      if (!sessionData.isPrivate && sessionData.channelId === targetChannelId) {
-        matchingSessions.push(sessionData)
-      }
-    }
-  }
-
-  return matchingSessions
+export function getRecentSessions(cache: PassiveReplyCache = defaultPassiveReplyCache) {
+  return cache.getRecentSessions().map(entry => ({
+    ...entry,
+    timestamp: entry.receivedAt,
+  }))
 }
 
 export function createLifecycleEvent(selfId: string, platform: string, subType: 'enable' | 'disable' | 'connect'): any {
@@ -882,12 +1389,9 @@ export function createLifecycleEvent(selfId: string, platform: string, subType: 
     meta_event_type: 'lifecycle',
     sub_type: subType,
     time: Math.floor(Date.now() / 1000),
-    self_id: parseInt(selfId) || selfId,
+    self_id: normalizeSelfId(selfId),
   }
 }
-
-
-
 
 export function parseCQCode(message: string): CQCode[] {
   const segments: CQCode[] = []
@@ -896,14 +1400,12 @@ export function parseCQCode(message: string): CQCode[] {
   let match: RegExpExecArray | null
 
   while ((match = regex.exec(message)) !== null) {
-
     if (match.index > lastIndex) {
-      const text = message.slice(lastIndex, match.index)
+      const text = unescapeCQ(message.slice(lastIndex, match.index))
       if (text) {
         segments.push({ type: 'text', data: { text } })
       }
     }
-
 
     const type = match[1]
     const paramStr = match[2] || ''
@@ -912,9 +1414,11 @@ export function parseCQCode(message: string): CQCode[] {
     if (paramStr) {
       const params = paramStr.split(',')
       for (const param of params) {
-        const [key, value] = param.split('=', 2)
-        if (key && value !== undefined) {
-          data[key] = decodeURIComponent(value)
+        const eqIndex = param.indexOf('=')
+        if (eqIndex > 0) {
+          const key = param.slice(0, eqIndex)
+          const rawValue = param.slice(eqIndex + 1)
+          data[key] = unescapeCQ(rawValue)
         }
       }
     }
@@ -923,9 +1427,8 @@ export function parseCQCode(message: string): CQCode[] {
     lastIndex = regex.lastIndex
   }
 
-
   if (lastIndex < message.length) {
-    const text = message.slice(lastIndex)
+    const text = unescapeCQ(message.slice(lastIndex))
     if (text) {
       segments.push({ type: 'text', data: { text } })
     }
@@ -934,12 +1437,14 @@ export function parseCQCode(message: string): CQCode[] {
   return segments
 }
 
-
-
-
 export function cqCodeToOneBotMessage(cqCodes: CQCode[]): OneBotMessage[] {
   return cqCodes.map(cq => ({
     type: cq.type,
-    data: cq.data
+    data: cq.data,
   }))
+}
+
+export function resetFallbackIdMaps(): void {
+  fallbackUserIdMap.clear()
+  fallbackChannelIdMap.clear()
 }

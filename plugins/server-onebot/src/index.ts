@@ -20,11 +20,17 @@ export const inject = {
   optional: ['notifier']
 }
 
-export const usage = readFileSync(resolve(__dirname, './../data/usage.md'), 'utf-8');
+export const usage = (() => {
+  try {
+    return readFileSync(resolve(__dirname, './../data/usage.md'), 'utf-8')
+  } catch {
+    return ''
+  }
+})();
 
-export let loggerError: (message: any, ...args: any[]) => void;
-export let loggerInfo: (message: any, ...args: any[]) => void;
-export let logInfo: (message: any, ...args: any[]) => void;
+export let loggerError: (message: any, ...args: any[]) => void = () => {};
+export let loggerInfo: (message: any, ...args: any[]) => void = () => {};
+export let logInfo: (message: any, ...args: any[]) => void = () => {};
 
 export interface Config {
   selfId: string
@@ -47,6 +53,8 @@ export interface Config {
     enabled: boolean
     interval: number
   }
+  autoPassiveReply?: boolean
+  passiveReplyTtl?: number
   statuscommand: boolean
   loggerinfo: boolean
 }
@@ -95,6 +103,8 @@ export const Config: Schema<Config> = Schema.intersect([
       enabled: Schema.boolean().default(true).description('启用心跳'),
       interval: Schema.number().default(5000).description('心跳间隔 (毫秒)'),
     }).description('心跳设置'),
+    autoPassiveReply: Schema.boolean().default(true).description('自动注入 QQ 官方机器人被动回复上下文（`msg_id`）<br>针对 `qq` / `qqguild` 平台，在发消息未显式携带 `reply` 段时自动附带最近一条未过期的入站消息上下文。'),
+    passiveReplyTtl: Schema.number().min(1).max(300).default(290).description('被动回复上下文缓存有效期（秒）<br>建议略小于 QQ 官方 5 分钟（300 秒）窗口，默认 290 秒。'),
     statuscommand: Schema.boolean().default(false).description("注册状态指令"),
     loggerinfo: Schema.boolean().default(false).description("日志调试模式 `提issue时请开启此项，并付上完整日志`").experimental(),
   })
@@ -226,5 +236,7 @@ async function startAutoShutdown(ctx: Context): Promise<void> {
 export * from './types'
 export * from './server'
 export * from './utils'
+export * from './message-id-mapper'
+export * from './passive-reply-cache'
 export * from './action'
 export * from './network'

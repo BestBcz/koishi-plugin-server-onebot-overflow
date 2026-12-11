@@ -8,7 +8,13 @@ import {
   OneBotRequestContext,
   RegisterActionOptions,
 } from './types'
-import { sessionToOneBotEvent, createHeartbeatEvent, createLifecycleEvent, storeRecentSession } from './utils'
+import { sessionToOneBotEvent, createHeartbeatEvent, createLifecycleEvent } from './utils'
+import { MessageIdMapper } from './message-id-mapper'
+import {
+  DEFAULT_PASSIVE_REPLY_TTL_SECONDS,
+  EntityCache,
+  PassiveReplyCache,
+} from './passive-reply-cache'
 import { logInfo, loggerError } from './index'
 import { WebSocketServer } from './network/websocket-server'
 import { WebSocketClient } from './network/websocket-client'
@@ -23,14 +29,26 @@ export class OneBotService extends Service implements OneBotActionDispatcher {
   private isStarted = false
   private isDisposed = false
   private router: ActionRouter
+  private messageIdMapper: MessageIdMapper
+  private passiveReplyCache: PassiveReplyCache
+  private entityCache: EntityCache
 
   constructor(ctx: Context, private serverConfig: Config) {
     super(ctx, 'onebot')
+    const ttlSeconds = serverConfig.passiveReplyTtl ?? DEFAULT_PASSIVE_REPLY_TTL_SECONDS
+    this.messageIdMapper = new MessageIdMapper()
+    this.passiveReplyCache = new PassiveReplyCache({ ttlMs: ttlSeconds * 1000 })
+    this.entityCache = new EntityCache()
     this.router = new ActionRouter(ctx, {
       selfId: serverConfig.selfId,
       selfname: serverConfig.selfname,
       groupname: serverConfig.groupname,
       appName: serverConfig.appName,
+      autoPassiveReply: serverConfig.autoPassiveReply ?? true,
+      passiveReplyTtl: ttlSeconds,
+      messageIdMapper: this.messageIdMapper,
+      passiveReplyCache: this.passiveReplyCache,
+      entityCache: this.entityCache,
     })
   }
 
@@ -132,6 +150,18 @@ export class OneBotService extends Service implements OneBotActionDispatcher {
     return this.router.getActions()
   }
 
+  getMessageIdMapper() {
+    return this.messageIdMapper
+  }
+
+  getPassiveReplyCache() {
+    return this.passiveReplyCache
+  }
+
+  getEntityCache() {
+    return this.entityCache
+  }
+
   private setupEventListeners() {
     this.ctx.middleware(async (session, next) => {
       void this.handleSessionEvent(session)
@@ -144,6 +174,7 @@ export class OneBotService extends Service implements OneBotActionDispatcher {
       'message-deleted',
       'guild-member-added',
       'guild-member-deleted',
+      'guild-member-removed',
     ]
     for (const eventType of eventTypes) {
       this.ctx.on(eventType as keyof import('koishi').Events, (session: Session) => {
@@ -155,18 +186,31 @@ export class OneBotService extends Service implements OneBotActionDispatcher {
   }
 
   private async handleSessionEvent(session: Session) {
-    storeRecentSession(session)
-    const event = await sessionToOneBotEvent(session, this.ctx, this.serverConfig.selfId)
-    if (!event) {
-      logInfo('Session event could not be converted to OneBot event: %s', session.type)
-      return
+    try {
+      if (session.type === 'message' || session.type === 'message-created') {
+        this.passiveReplyCache.record(session)
+      }
+      this.entityCache.recordSession(session)
+
+      const event = await sessionToOneBotEvent(session, this.ctx, this.serverConfig.selfId, {
+        messageIdMapper: this.messageIdMapper,
+      })
+      if (!event) {
+        logInfo('Session event could not be converted to OneBot event: %s', session.type)
+        return
+      }
+      this.broadcastEvent(event)
+    } catch (error) {
+      loggerError('Failed to handle session event (%s): %s', session?.type, error instanceof Error ? error.message : String(error))
+      if (error instanceof Error && error.stack) {
+        logInfo('[onebot:session-error-stack] %s', error.stack)
+      }
     }
-    this.broadcastEvent(event)
   }
 
   private handleBotStatusChange(bot: any) {
     if (bot.platform === 'onebot') return
-    this.broadcastEvent(createLifecycleEvent(bot.selfId, bot.platform, 'connect'))
+    this.broadcastEvent(createLifecycleEvent(this.serverConfig.selfId || bot.selfId, bot.platform, 'connect'))
   }
 
   private broadcastEvent(event: any) {

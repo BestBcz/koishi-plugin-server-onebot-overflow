@@ -358,12 +358,19 @@ export class BotFinder {
 
 
 
-      const channels = await this.ctx.database.get('channel', {
+      let channels = await this.ctx.database.get('channel', {
         guildId: channelId
       })
 
       if (channels.length === 0) {
-        throw new Error(`No channel found for channelId: ${channelId}`)
+        channels = await this.ctx.database.get('channel', {
+          id: channelId
+        })
+      }
+
+      if (channels.length === 0) {
+        logInfo('No channel found for channelId: %s', channelId)
+        return null
       }
 
 
@@ -455,12 +462,25 @@ export class BotFinder {
 
 
     if (params.user_id) {
-
       const originalUserId = await decodeStringId(params.user_id, this.ctx)
       logInfo('Decoded user_id %s to %s', params.user_id, originalUserId)
-      const bot = await this.findBotByUserId(originalUserId)
-      if (bot) {
-        return bot
+      if (originalUserId) {
+        try {
+          const bot = await this.findBotByUserId(originalUserId)
+          if (bot) {
+            return bot
+          }
+        } catch (error) {
+          logInfo('findBotByUserId fallback for %s: %s', originalUserId, error instanceof Error ? error.message : String(error))
+        }
+
+        const privateChannelId = await this.getchannelprivateId(originalUserId)
+        if (privateChannelId) {
+          const bot = await this.findBotByChannelId(privateChannelId)
+          if (bot) {
+            return bot
+          }
+        }
       }
     }
 
