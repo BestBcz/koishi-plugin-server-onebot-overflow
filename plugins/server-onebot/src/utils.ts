@@ -223,6 +223,17 @@ function detectMimeFromBase64(base64: string, defaultMimeType: string): string {
   return defaultMimeType
 }
 
+function windowsPathToFileUrl(winPath: string): string {
+  const normalized = winPath.replace(/\\/g, '/')
+  const drive = normalized.slice(0, 2)
+  const rest = normalized
+    .slice(2)
+    .split('/')
+    .map(segment => encodeURIComponent(segment))
+    .join('/')
+  return `file:///${drive}${rest.startsWith('/') ? rest : `/${rest}`}`
+}
+
 /**
  * Normalizes OneBot media `file` / `url` values (`base64://`, `data:`, `http(s)://`, `file://`, or local paths)
  * into a URL format understood by Koishi & `@satorijs/adapter-qq`.
@@ -258,19 +269,24 @@ export function normalizeMediaUrl(
   }
 
   if (trimmed.startsWith('file://')) {
-    // Normalize Windows paths such as `file://C:\foo\bar.png` or `file://C:/foo/bar.png`
+    // Normalize Windows paths such as `file://C:\foo\bar.png`, `file://C:/foo/bar.png`, or `file:///C:\foo\bar.png`
     const rest = trimmed.slice('file://'.length)
     if (/^[a-zA-Z]:[\\/]/.test(rest)) {
-      return pathToFileURL(rest.replace(/\//g, '\\')).href
+      return windowsPathToFileUrl(rest)
     }
-    if (/^\/[a-zA-Z]:\\/.test(rest)) {
-      return pathToFileURL(rest.slice(1)).href
+    if (/^\/[a-zA-Z]:[\\/]/.test(rest) && rest.includes('\\')) {
+      return windowsPathToFileUrl(rest.slice(1))
     }
     return trimmed
   }
 
-  // Raw Windows drive path (e.g. `C:\path\to\file.png`) or POSIX absolute path (`/tmp/file.png`)
-  if (/^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith('/')) {
+  // Raw Windows drive path (e.g. `C:\path\to\file.png`)
+  if (/^[a-zA-Z]:[\\/]/.test(trimmed)) {
+    return windowsPathToFileUrl(trimmed)
+  }
+
+  // POSIX absolute path (`/tmp/file.png`)
+  if (trimmed.startsWith('/')) {
     try {
       return pathToFileURL(trimmed).href
     } catch {

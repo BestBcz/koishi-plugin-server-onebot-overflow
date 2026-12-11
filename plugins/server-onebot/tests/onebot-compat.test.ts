@@ -545,6 +545,10 @@ test('Media URL normalization, CQ-code parsing, and non-QQ adapter compatibility
     normalizeMediaUrl('file://C:\\Users\\test\\img.png', 'image/png', true),
     'file:///C:/Users/test/img.png',
   )
+  assert.equal(
+    normalizeMediaUrl('file:///C:\\Users\\Administrator\\Desktop\\overflow-1.0.3\\bilidownload\\thumb.jpg', 'image/png', true),
+    'file:///C:/Users/Administrator/Desktop/overflow-1.0.3/bilidownload/thumb.jpg',
+  )
 
   // CQ code preserves `=` inside URL query strings and base64 padding
   const cq = parseCQCode('[CQ:image,file=https://a.com/x.png?k=1&m=2]hello[CQ:image,file=base64://iVBORw0KGgo==]')
