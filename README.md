@@ -1,104 +1,35 @@
-# <img src="https://raw.githubusercontent.com/Tarikul-Islam-Anik/Animated-Fluent-Emojis/master/Emojis/Smilies/Blue%20Heart.png" alt="Blue Heart" width="35" height="35" /> koishi-shangxue-apps
+# koishi-plugin-server-onebot-overflow
 
-## 项目简介📚
+[![npm](https://img.shields.io/npm/v/koishi-plugin-server-onebot-overflow?style=flat-square)](https://www.npmjs.com/package/koishi-plugin-server-onebot-overflow)
+[![license](https://img.shields.io/npm/l/koishi-plugin-server-onebot-overflow?style=flat-square)](./LICENSE)
 
-欢迎来到 `koishi-shangxue-apps` 项目仓库！ ✨
+为 `server-onebot` 适配 Overflow 与 QQ 官方机器人（`adapter-qq`）的 Koishi OneBot v11 服务端插件。
 
-这里集合了我在 Koishi 上独立开发的各种插件，旨在增强和扩展 Koishi 的功能。
+> 基于 [koishi-shangxue-plugins/koishi-shangxue-apps](https://github.com/koishi-shangxue-plugins/koishi-shangxue-apps) 中的 `koishi-plugin-server-onebot` 改造，遵循 MIT 协议。
 
-**如何找到你需要的插件？**
+## 特性
 
-本仓库的 `plugins` 文件夹下包含了所有插件。每个插件都有独立的文件夹，以插件名称命名。  
+- **双向 `int32` `message_id` 映射**：将 QQ 官方 `ROBOT1.0_...` 等字符串消息 ID 映射为正 `int32` 整数（带 LRU 淘汰与回绕），解决 Overflow 解析 `NumberFormatException`，并在 `reply` / `get_msg` / `delete_msg` 中自动还原。
+- **QQ 被动回复上下文自动注入**：按会话缓存最近入站 `session`（默认 TTL 290 秒，可配置开关 `autoPassiveReply` 与 `passiveReplyTtl`），连续图文回复时配合 `adapter-qq` 自动递增 `msg_seq`。
+- **Overflow / OneBot v11 严格兼容**：数值字段类型校验、`@机器人` 与前导空白清洗、`base64://` / `file://` / `http(s)://` 多媒体处理，以及常用查询接口的优雅降级。
+- **向后兼容**：保持原有正向/反向 WebSocket、心跳、自定义 Action 扩展能力，同时兼容其他非 QQ 官方适配器。
 
-请浏览 `plugins` 文件夹，找到你感兴趣的插件，并查阅其 `readme.md` 文件以获取详细的使用说明和配置信息。
+## 安装
 
+在 Koishi 插件市场搜索 `server-onebot-overflow` 安装，或使用包管理器安装：
 
-例如，`emojihub-bili` 插件的说明文档位于： [plugins/emojihub-bili/readme.md](plugins/emojihub-bili/readme.md)
-
-**重要提示：**
-
--   由于代码上传可能存在延迟，npm 上的版本可能更新。如果发现仓库代码与 npm 版本不一致，请以 npm 平台发布的版本为准。
--   发现 Bug 或有任何问题？ 欢迎[提交 Issue](https://github.com/koishi-shangxue-plugins/koishi-shangxue-apps/issues/new/choose)！
--   如果你发现本项目的提交（commit）长时间未更新，这意味着作者暂停了本项目的更新，并且不再维护。请自行判断项目的使用情况。
--   部分插件的 `package.json` 内名称包含 `@shangxueink` 的插件是我的私用插件，我不会接受关于这些插件的功能增改请求，仅接受 issue 反馈 bug。
-
----
-
-## 开发者指南 🛠️
-
-### 如何在项目模板中开发此仓库
-
-1.  **创建项目模板** 🚀
-
-    ```shell
-    yarn create koishi
-    ```
-
-    一路回车，直到弹出 Koishi 的 WebUI。
-
-2.  **进入项目模板根目录** 📂
-
-    先在 Koishi 终端按下 `Ctrl + C` 退出项目模板，然后 `cd` 进入目录：
-
-    ```shell
-    cd koishi-app
-    ```
-
-3.  **克隆本仓库** ⬇️
-
-    ```shell
-    yarn clone koishi-shangxue-plugins/koishi-shangxue-apps
-    ```
-
-4.  **以开发模式启动** 🚧
-    
-    ```shell
-    yarn dev
-    ```
-
-### 插件语言说明
-
-<img src="https://raw.githubusercontent.com/MikeCodesDotNET/ColoredBadges/master/svg/dev/languages/js.svg" alt="js" style="max-width: 50%;">
-
-本项目中，部分插件直接使用 JavaScript 编写，而非 TypeScript 编译。同时，也有部分插件使用 TypeScript 开发。
-
-🔄 两者都支持 HMR 热重载，但在进行二次开发时，请根据插件的编写语言进行区分。
-
-### 发布 npm 包 📦
-
-本项目的贡献者可以在 `.publish/npmpublish` 目录下放置需要发布的 npm 包。
-
-发布时，请确保将所有相关文件放在该目录中。
-
-**目录结构**
-
-```shell
-publish/
-├── npmpublish/
-│   ├── lib
-│   ├── dist
-│   ├── LICENSE.txt # 已经存在，无需上传
-│   ├── package.json
-│   ├── readme.md
-│   └── ...  # 上传其他需要发布的文件
-└── npmpublish_temp/
-    └── LICENSE.txt # 模板文件，请勿改动
+```bash
+npm install koishi-plugin-server-onebot-overflow
 ```
 
-在 `npmpublish` 目录下，确保包含 `package.json` 和其他相关文件，以便顺利发布 npm 包。
+## 开发与测试
 
-具体实现效果 [请参见 .github 文件](.github/workflows/publish.yml)
-
-**本地发布 (可选)**
-
-如果遇到资源文件过大等不方便上传发布的情况，可以在本地使用以下命令发布：
-
-```
-npm publish --registry=https://registry.npmjs.org/ --access=public
+```bash
+npm install
+npm run build
+npm test
 ```
 
----
+## License
 
-## 许可证 📜
-
-本项目采用 MIT 许可证，详情请参见 [LICENSE](./LICENSE) 文件。
+MIT
