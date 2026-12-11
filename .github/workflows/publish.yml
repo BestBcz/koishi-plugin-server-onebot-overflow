@@ -42,5 +42,5 @@ jobs:
           if [ "${{ inputs.dry_run }}" = "true" ]; then
             npm publish --dry-run --access public
           else
-            npm publish --provenance --access public
+            npm publish --access public
           fi
